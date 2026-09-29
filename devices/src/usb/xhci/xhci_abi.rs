@@ -241,9 +241,9 @@ impl Trb {
     }
 
     /// Get interrupt target.
-    pub fn interrupter_target(&self) -> u8 {
+    pub fn interrupter_target(&self) -> u16 {
         const STATUS_INTERRUPTER_TARGET_OFFSET: u8 = 22;
-        (self.get_status() >> STATUS_INTERRUPTER_TARGET_OFFSET) as u8
+        (self.get_status() >> STATUS_INTERRUPTER_TARGET_OFFSET) as u16
     }
 
     /// Only some of trb types could appear in transfer ring.
@@ -797,12 +797,14 @@ pub struct InputControlContext {
 impl InputControlContext {
     /// Get drop context flag.
     pub fn drop_context_flag(&self, idx: u8) -> bool {
-        (self.get_drop_context_flags() & (1 << idx)) != 0
+        let mask = 1u32.checked_shl(idx as u32).unwrap_or(0);
+        (self.get_drop_context_flags() & mask) != 0
     }
 
     /// Get add context flag.
     pub fn add_context_flag(&self, idx: u8) -> bool {
-        (self.get_add_context_flags() & (1 << idx)) != 0
+        let mask = 1u32.checked_shl(idx as u32).unwrap_or(0);
+        (self.get_add_context_flags() & mask) != 0
     }
 }
 
@@ -987,5 +989,88 @@ mod tests {
             std::mem::size_of::<DeviceContext>(),
             32 * DEVICE_CONTEXT_ENTRY_SIZE
         );
+    }
+
+    #[test]
+    fn trb_interrupter_target_preserves_10_bits() {
+        let mut trb = Trb::new();
+        trb.set_status(256u32 << 22);
+        assert_eq!(trb.interrupter_target(), 256);
+
+        trb.set_status(1023u32 << 22);
+        assert_eq!(trb.interrupter_target(), 1023);
+    }
+
+    #[test]
+    fn input_control_context_flags_out_of_range() {
+        let mut ctx = InputControlContext::new();
+        ctx.set_drop_context_flags(u32::MAX);
+        ctx.set_add_context_flags(u32::MAX);
+
+        assert!(ctx.drop_context_flag(0));
+        assert!(ctx.drop_context_flag(31));
+        assert!(!ctx.drop_context_flag(32));
+        assert!(!ctx.drop_context_flag(u8::MAX));
+
+        assert!(ctx.add_context_flag(0));
+        assert!(ctx.add_context_flag(31));
+        assert!(!ctx.add_context_flag(32));
+        assert!(!ctx.add_context_flag(u8::MAX));
+    }
+}
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    #[kani::proof]
+    fn proof_input_control_context_flags() {
+        let drop_flags: u32 = kani::any();
+        let add_flags: u32 = kani::any();
+        let idx: u8 = kani::any();
+
+        let mut ctx = InputControlContext::new();
+        ctx.set_drop_context_flags(drop_flags);
+        ctx.set_add_context_flags(add_flags);
+
+        let drop_bit = ctx.drop_context_flag(idx);
+        let add_bit = ctx.add_context_flag(idx);
+
+        if idx >= 32 {
+            assert!(!drop_bit);
+            assert!(!add_bit);
+        } else {
+            assert!(drop_bit == ((drop_flags & (1u32 << idx)) != 0));
+            assert!(add_bit == ((add_flags & (1u32 << idx)) != 0));
+        }
+    }
+
+    #[kani::proof]
+    fn proof_trb_fields_and_dequeue_ptr() {
+        let bytes: [u8; 16] = kani::any();
+        let gpa_val: u64 = kani::any();
+
+        let ptr = DequeuePtr::new(GuestAddress(gpa_val));
+        assert!(ptr.get_gpa().0 == (gpa_val & !0xf));
+
+        let Ok(trb) = Trb::read_from_bytes(&bytes) else {
+            return;
+        };
+        let status = trb.get_status();
+
+        // Full 10-bit interrupter_target field (bits 22..=31 of status) must be preserved.
+        let target = trb.interrupter_target();
+        assert!(target == ((status >> 22) as u16));
+        assert!(target < 1024);
+
+        if let Ok(len) = trb.transfer_length() {
+            assert!(len <= 0x1ffff);
+        }
+        let _ = trb.can_be_in_transfer_ring();
+        let _ = trb.get_chain_bit();
+        let _ = trb.immediate_data();
+
+        let normal_cast = trb.checked_cast::<NormalTrb>();
+        assert!(normal_cast.is_ok() == matches!(trb.get_trb_type(), Ok(TrbType::Normal)));
     }
 }

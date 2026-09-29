@@ -25,6 +25,8 @@ pub enum Error {
     CastTrb(TrbError),
     #[error("immediate data longer than allowed: {0}")]
     ImmediateDataTooLong(usize),
+    #[error("buffer length overflow")]
+    LengthOverflow,
     #[error("cannot read guest memory: {0}")]
     ReadGuestMemory(GuestMemoryError),
     #[error("unknown trb type: {0}")]
@@ -61,13 +63,31 @@ impl ScatterGatherBuffer {
     pub fn len(&self) -> Result<usize> {
         let mut total_len = 0usize;
         for atrb in &self.td {
-            total_len += atrb
+            let trb_len = atrb
                 .trb
                 .cast::<NormalTrb>()
                 .map_err(Error::CastTrb)?
                 .get_trb_transfer_length() as usize;
+            total_len = Self::checked_add_len(total_len, trb_len)?;
         }
         Ok(total_len)
+    }
+
+    fn checked_add_len(total_len: usize, trb_len: usize) -> Result<usize> {
+        total_len.checked_add(trb_len).ok_or(Error::LengthOverflow)
+    }
+
+    /// Computes the next slice end index for copying up to `trb_len` bytes starting at `offset` in
+    /// a buffer of length `buffer_len`.
+    ///
+    /// Returns `None` if `offset >= buffer_len` (no remaining space in the buffer).
+    fn next_chunk_end(buffer_len: usize, offset: usize, trb_len: usize) -> Option<usize> {
+        let remaining = buffer_len.checked_sub(offset)?;
+        if remaining == 0 {
+            return None;
+        }
+        let chunk_len = remaining.min(trb_len);
+        Some(offset + chunk_len)
     }
 
     pub fn is_empty(&self) -> Result<bool> {
@@ -98,17 +118,9 @@ impl ScatterGatherBuffer {
         let mut offset = 0;
         for atrb in &self.td {
             let (guest_address, len) = self.get_trb_data(atrb)?;
-            let buffer_len = {
-                if offset == buffer.len() {
-                    return Ok(total_size);
-                }
-                if buffer.len() > offset + len {
-                    len
-                } else {
-                    buffer.len() - offset
-                }
+            let Some(buffer_end) = Self::next_chunk_end(buffer.len(), offset, len) else {
+                return Ok(total_size);
             };
-            let buffer_end = offset + buffer_len;
             let cur_buffer = &mut buffer[offset..buffer_end];
             offset = buffer_end;
             total_size += self
@@ -125,17 +137,9 @@ impl ScatterGatherBuffer {
         let mut offset = 0;
         for atrb in &self.td {
             let (guest_address, len) = self.get_trb_data(atrb)?;
-            let buffer_len = {
-                if offset == buffer.len() {
-                    return Ok(total_size);
-                }
-                if buffer.len() > offset + len {
-                    len
-                } else {
-                    buffer.len() - offset
-                }
+            let Some(buffer_end) = Self::next_chunk_end(buffer.len(), offset, len) else {
+                return Ok(total_size);
             };
-            let buffer_end = offset + buffer_len;
             let cur_buffer = &buffer[offset..buffer_end];
             offset = buffer_end;
             total_size += self
@@ -225,5 +229,69 @@ mod test {
         let mut data_read = [0; 8];
         buffer.read(&mut data_read).unwrap();
         assert_eq!(data_read, expected_immediate_data);
+    }
+
+    #[test]
+    fn checked_add_len_overflow() {
+        assert_eq!(
+            ScatterGatherBuffer::checked_add_len(usize::MAX - 5, 5).unwrap(),
+            usize::MAX
+        );
+        assert!(matches!(
+            ScatterGatherBuffer::checked_add_len(usize::MAX, 1),
+            Err(Error::LengthOverflow)
+        ));
+    }
+
+    #[test]
+    fn next_chunk_end_clamping() {
+        assert_eq!(ScatterGatherBuffer::next_chunk_end(10, 0, 4), Some(4));
+        assert_eq!(ScatterGatherBuffer::next_chunk_end(10, 4, 3), Some(7));
+        assert_eq!(ScatterGatherBuffer::next_chunk_end(10, 4, 100), Some(10));
+        assert_eq!(
+            ScatterGatherBuffer::next_chunk_end(10, 4, usize::MAX),
+            Some(10)
+        );
+        assert_eq!(ScatterGatherBuffer::next_chunk_end(10, 10, 4), None);
+        assert_eq!(ScatterGatherBuffer::next_chunk_end(10, 11, 4), None);
+        assert_eq!(ScatterGatherBuffer::next_chunk_end(0, 0, 4), None);
+    }
+}
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    #[kani::proof]
+    fn proof_scatter_gather_bounds_and_len() {
+        let buffer_len: usize = kani::any();
+        let offset: usize = kani::any();
+        let trb_len: usize = kani::any();
+
+        match ScatterGatherBuffer::next_chunk_end(buffer_len, offset, trb_len) {
+            None => {
+                assert!(offset >= buffer_len);
+            }
+            Some(buffer_end) => {
+                assert!(offset < buffer_len);
+                assert!(buffer_end >= offset);
+                assert!(buffer_end <= buffer_len);
+                let chunk_len = buffer_end - offset;
+                assert!(chunk_len <= trb_len);
+                assert!(chunk_len == (buffer_len - offset).min(trb_len));
+            }
+        }
+
+        let total_len: usize = kani::any();
+        match ScatterGatherBuffer::checked_add_len(total_len, trb_len) {
+            Ok(sum) => {
+                assert!(sum >= total_len);
+                assert!(sum - total_len == trb_len);
+            }
+            Err(Error::LengthOverflow) => {
+                assert!(total_len > usize::MAX - trb_len);
+            }
+            Err(_) => unreachable!(),
+        }
     }
 }

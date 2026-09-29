@@ -663,12 +663,13 @@ impl XhciTransfer {
 fn trb_is_valid(atrb: &AddressedTrb) -> bool {
     let can_be_in_transfer_ring = match atrb.trb.can_be_in_transfer_ring() {
         Ok(v) => v,
-        Err(e) => {
-            error!("unknown error {:?}", e);
+        Err(_e) => {
+            #[cfg(not(kani))]
+            error!("unknown error {:?}", _e);
             return false;
         }
     };
-    can_be_in_transfer_ring && (atrb.trb.interrupter_target() < MAX_INTERRUPTER)
+    can_be_in_transfer_ring && (atrb.trb.interrupter_target() < u16::from(MAX_INTERRUPTER))
 }
 
 #[cfg(test)]
@@ -1145,5 +1146,49 @@ mod tests {
                 },
             ]
         );
+    }
+
+    #[test]
+    fn trb_is_valid_rejects_high_interrupter_target() {
+        let mut trb = Trb::new();
+        trb.cast_mut::<NormalTrb>()
+            .unwrap()
+            .set_trb_type(TrbType::Normal);
+        assert!(trb_is_valid(&AddressedTrb { trb, gpa: 0x100 }));
+
+        // Interrupter target 256 (0x100) previously truncated to 0 as u8.
+        trb.set_status(256u32 << 22);
+        assert!(!trb_is_valid(&AddressedTrb { trb, gpa: 0x100 }));
+    }
+}
+
+#[cfg(kani)]
+mod kani_proofs {
+    use zerocopy::FromBytes;
+
+    use super::*;
+    use crate::usb::xhci::xhci_abi::Trb;
+
+    #[kani::proof]
+    fn proof_trb_is_valid() {
+        let bytes: [u8; 16] = kani::any();
+        let gpa: u64 = kani::any();
+
+        let Ok(trb) = Trb::read_from_bytes(&bytes) else {
+            return;
+        };
+        let status = trb.get_status();
+
+        let atrb = AddressedTrb { trb, gpa };
+        let valid = trb_is_valid(&atrb);
+        let expected_valid = matches!(atrb.trb.can_be_in_transfer_ring(), Ok(true))
+            && ((status >> 22) < u32::from(MAX_INTERRUPTER));
+        assert!(valid == expected_valid);
+        if valid {
+            // Must have interrupter_target == 0 (< MAX_INTERRUPTER == 1) across all 10 bits.
+            assert!(atrb.trb.interrupter_target() == 0);
+            assert!((status >> 22) == 0);
+            assert!(matches!(atrb.trb.can_be_in_transfer_ring(), Ok(true)));
+        }
     }
 }
