@@ -602,18 +602,20 @@ impl DeviceSlot {
         // TODO(jkwang) verify this
         // The spec has multiple contradictions about validating context parameters in sections
         // 4.6.7, 6.2.3.3. To keep things as simple as possible we do no further validation here.
+        let input_context_ptr = GuestAddress(trb.get_input_context_pointer());
         let input_control_context: InputControlContext = self
             .mem
-            .read_obj_from_addr(GuestAddress(trb.get_input_context_pointer()))
+            .read_obj_from_addr(input_context_ptr)
             .map_err(Error::ReadGuestMemory)?;
 
         let mut device_context = self.get_device_context()?;
         if input_control_context.add_context_flag(0) {
+            let slot_ctx_addr = input_context_ptr
+                .checked_add(DEVICE_CONTEXT_ENTRY_SIZE as u64)
+                .ok_or(Error::BadInputContextAddr(input_context_ptr))?;
             let input_slot_context: SlotContext = self
                 .mem
-                .read_obj_from_addr(GuestAddress(
-                    trb.get_input_context_pointer() + DEVICE_CONTEXT_ENTRY_SIZE as u64,
-                ))
+                .read_obj_from_addr(slot_ctx_addr)
                 .map_err(Error::ReadGuestMemory)?;
             device_context
                 .slot_context
@@ -627,11 +629,12 @@ impl DeviceSlot {
         // From 6.2.3.3: "Endpoint Contexts 2 throught 31 shall not be evaluated by the Evaluate
         // Context Command".
         if input_control_context.add_context_flag(1) {
+            let ep0_ctx_addr = input_context_ptr
+                .checked_add(2 * DEVICE_CONTEXT_ENTRY_SIZE as u64)
+                .ok_or(Error::BadInputContextAddr(input_context_ptr))?;
             let ep0_context: EndpointContext = self
                 .mem
-                .read_obj_from_addr(GuestAddress(
-                    trb.get_input_context_pointer() + 2 * DEVICE_CONTEXT_ENTRY_SIZE as u64,
-                ))
+                .read_obj_from_addr(ep0_ctx_addr)
                 .map_err(Error::ReadGuestMemory)?;
             device_context.endpoint_context[0]
                 .set_max_packet_size(ep0_context.get_max_packet_size());
@@ -874,10 +877,13 @@ impl DeviceSlot {
         let endpoint_context = &mut device_context.endpoint_context[transfer_ring_index];
         let max_pstreams = endpoint_context.get_max_primary_streams();
         let tr_dequeue_pointer = endpoint_context.get_tr_dequeue_pointer().get_gpa();
-        let endpoint_context_addr = self
-            .get_device_context_addr()?
-            .unchecked_add(size_of::<SlotContext>() as u64)
-            .unchecked_add(size_of::<EndpointContext>() as u64 * transfer_ring_index as u64);
+        let device_context_ptr = self.get_device_context_addr()?;
+        let endpoint_context_addr = device_context_ptr
+            .checked_add(
+                size_of::<SlotContext>() as u64
+                    + size_of::<EndpointContext>() as u64 * transfer_ring_index as u64,
+            )
+            .ok_or(Error::BadDeviceContextAddr(device_context_ptr))?;
         let trcs = if max_pstreams > 0 {
             if !valid_max_pstreams(max_pstreams) {
                 return Err(Error::BadEndpointContext(endpoint_context_addr));
@@ -1000,11 +1006,13 @@ impl DeviceSlot {
     }
 
     fn get_device_context_addr(&self) -> Result<GuestAddress> {
+        let dcbaap = GuestAddress(self.dcbaap.get_value());
+        let entry_addr = dcbaap
+            .checked_add(size_of::<u64>() as u64 * self.slot_id as u64)
+            .ok_or(Error::BadDeviceContextAddr(dcbaap))?;
         let addr: u64 = self
             .mem
-            .read_obj_from_addr(GuestAddress(
-                self.dcbaap.get_value() + size_of::<u64>() as u64 * self.slot_id as u64,
-            ))
+            .read_obj_from_addr(entry_addr)
             .map_err(Error::ReadGuestMemory)?;
         Ok(GuestAddress(addr))
     }
@@ -1301,5 +1309,39 @@ mod tests {
         assert!(found);
 
         test_device_slots.cleanup();
+    }
+}
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    #[kani::proof]
+    fn proof_device_slot_validation_and_context_addrs() {
+        let slot_id: u8 = kani::any();
+        let endpoint_id: u8 = kani::any();
+        let max_pstreams: u8 = kani::any();
+        let dcbaap_val: u64 = kani::any();
+        let input_ctx_val: u64 = kani::any();
+        let dci: u8 = kani::any();
+
+        assert!(valid_slot_id(slot_id) == (1..=MAX_SLOTS).contains(&slot_id));
+        assert!(valid_endpoint_id(endpoint_id) == (1..DCI_INDEX_END).contains(&endpoint_id));
+
+        if valid_max_pstreams(max_pstreams) {
+            let pstreams = 1usize << (max_pstreams + 1);
+            assert!(pstreams <= 16);
+        }
+
+        // Verify DCBAAP + slot_id * 8 and input_context_ptr + (dci + 1) * 32 checked arithmetic.
+        let dcbaap_entry =
+            GuestAddress(dcbaap_val).checked_add(size_of::<u64>() as u64 * slot_id as u64);
+        assert!(dcbaap_entry.is_some() == (dcbaap_val <= u64::MAX - (slot_id as u64 * 8)));
+
+        if dci < DCI_INDEX_END {
+            let offset = (dci as u64 + 1) * DEVICE_CONTEXT_ENTRY_SIZE as u64;
+            let input_entry = GuestAddress(input_ctx_val).checked_add(offset);
+            assert!(input_entry.is_some() == (input_ctx_val <= u64::MAX - offset));
+        }
     }
 }
