@@ -486,7 +486,7 @@ impl VirtioGpuScanout {
                 data.drm_format,
                 data.strides[0],
                 data.offsets[0],
-                0,
+                DRM_FORMAT_MOD_INVALID,
             ),
             None => {
                 let query = rutabaga.resource3d_info(resource.resource_id).ok()?;

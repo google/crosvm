@@ -46,7 +46,7 @@ pub struct wl_output {
 }
 #[repr(C)]
 pub struct dwl_context {
-    pub _bindgen_opaque_blob: [u64; 52usize],
+    pub _bindgen_opaque_blob: [u64; 960usize],
 }
 #[repr(C)]
 #[derive(Debug, Copy, Clone)]
@@ -176,4 +176,11 @@ extern "C" {
 }
 extern "C" {
     pub fn dwl_surface_set_scanout_id(self_: *mut dwl_surface, scanout_id: u32);
+}
+extern "C" {
+    pub fn dwl_context_supports_dmabuf(
+        self_: *const dwl_context,
+        fourcc: u32,
+        modifier: u64,
+    ) -> bool;
 }
