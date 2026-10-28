@@ -45,9 +45,7 @@ use vm_control::VmMemoryRegionId;
 use vm_control::VmMemorySource;
 
 use crate::pci::acpi::DeviceVcfgRegister;
-use crate::pci::acpi::DsmMethod;
 use crate::pci::acpi::PowerResourceMethod;
-use crate::pci::acpi::SHM_OFFSET;
 use crate::pci::msi::MsiConfig;
 use crate::pci::msi::MsiStatus;
 use crate::pci::msi::PCI_MSI_FLAGS;
@@ -74,7 +72,6 @@ use crate::pci::PciBarRegionType;
 use crate::pci::PciCapabilityID;
 use crate::pci::PciClassCode;
 use crate::pci::PciInterruptPin;
-use crate::pci::PCI_VCFG_DSM;
 use crate::pci::PCI_VCFG_PM;
 use crate::pci::PCI_VENDOR_ID_INTEL;
 use crate::vfio::VfioDevice;
@@ -670,7 +667,6 @@ pub struct VfioPciDevice {
     sysfs_path: PathBuf,
     // PCI Express Extended Capabilities
     ext_caps: Vec<ExtCap>,
-    vcfg_shm_mmap: Option<MemoryMapping>,
     mapped_mmio_bars: BTreeMap<PciBarIndex, (u64, Vec<VmMemoryRegionId>)>,
     activated: bool,
     base_class_code: PciClassCode,
@@ -835,7 +831,6 @@ impl VfioPciDevice {
             vm_socket_vm: Some(vfio_device_socket_vm),
             sysfs_path: sysfs_path.to_path_buf(),
             ext_caps,
-            vcfg_shm_mmap: None,
             mapped_mmio_bars: BTreeMap::new(),
             activated: false,
             base_class_code,
@@ -1895,29 +1890,6 @@ impl PciDevice for VfioPciDevice {
                     }
                 };
             }
-            PCI_VCFG_DSM => {
-                if let Some(shm) = &self.vcfg_shm_mmap {
-                    let mut args = [0u8; 4096];
-                    if let Err(e) = shm.read_slice(&mut args, 0) {
-                        error!("failed to read DSM Args: {}", e);
-                        return;
-                    }
-                    let res = match self.device.acpi_dsm(&args) {
-                        Ok(r) => r,
-                        Err(e) => {
-                            error!("failed to call DSM: {}", e);
-                            return;
-                        }
-                    };
-                    if let Err(e) = shm.write_slice(&res, 0) {
-                        error!("failed to write DSM result: {}", e);
-                        return;
-                    }
-                    if let Err(e) = shm.msync() {
-                        error!("failed to msync: {}", e)
-                    }
-                }
-            }
             _ => warn!(
                 "{} write unsupported vcfg register {}",
                 self.debug_label(),
@@ -1976,33 +1948,18 @@ impl PciDevice for VfioPciDevice {
 
     fn generate_acpi_methods(&mut self) -> (Vec<u8>, Option<(u32, MemoryMapping)>) {
         let mut amls = Vec::new();
-        let mut shm = None;
         if let Some(pci_address) = self.pci_address {
             let vcfg_offset = pci_address.to_config_address(0, 13);
-            if let Ok(vcfg_register) = DeviceVcfgRegister::new(vcfg_offset) {
-                vcfg_register.to_aml_bytes(&mut amls);
-                shm = vcfg_register
-                    .create_shm_mmap()
-                    .map(|shm| (vcfg_offset + SHM_OFFSET, shm));
-                self.vcfg_shm_mmap = vcfg_register.create_shm_mmap();
-                // All vfio-pci devices should have virtual _PRx method, otherwise
-                // host couldn't know whether device has enter into suspend state,
-                // host would always think it is in active state, so its parent PCIe
-                // switch couldn't enter into suspend state.
-                PowerResourceMethod {}.to_aml_bytes(&mut amls);
-                // TODO: WIP: Ideally, we should generate DSM only if the physical
-                // device has a _DSM; however, such information is not provided by
-                // Linux. As a temporary workaround, we chech whether there is an
-                // associated ACPI companion device node and skip generating guest
-                // _DSM if there is none.
-                let acpi_path = self.sysfs_path.join("firmware_node/path");
-                if acpi_path.exists() {
-                    DsmMethod {}.to_aml_bytes(&mut amls);
-                }
-            }
+            let vcfg_register = DeviceVcfgRegister::new(vcfg_offset);
+            vcfg_register.to_aml_bytes(&mut amls);
+            // All vfio-pci devices should have virtual _PRx method, otherwise
+            // host couldn't know whether device has enter into suspend state,
+            // host would always think it is in active state, so its parent PCIe
+            // switch couldn't enter into suspend state.
+            PowerResourceMethod {}.to_aml_bytes(&mut amls);
         }
 
-        (amls, shm)
+        (amls, None)
     }
 }
 
