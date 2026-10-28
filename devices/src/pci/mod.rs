@@ -27,7 +27,6 @@ pub use resources::PciAddressError;
 use serde::Deserialize;
 use serde::Serialize;
 
-pub use self::acpi::GpeScope;
 #[cfg(any(target_os = "android", target_os = "linux"))]
 pub use self::coiommu::CoIommuDev;
 #[cfg(any(target_os = "android", target_os = "linux"))]
@@ -108,7 +107,6 @@ impl PciInterruptPin {
 // VCFG
 pub const PCI_VCFG_PM: usize = 0x0;
 pub const PCI_VCFG_DSM: usize = 0x1;
-pub const PCI_VCFG_NOTY: usize = 0x2;
 
 pub const PCI_VENDOR_ID_INTEL: u16 = 0x8086;
 pub const PCI_VENDOR_ID_REDHAT: u16 = 0x1b36;

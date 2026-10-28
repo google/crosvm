@@ -1112,7 +1112,7 @@ impl arch::LinuxArch for X8664arch {
             .map(|(dev, jail_orig)| (dev.into_pci_device().unwrap(), jail_orig))
             .collect();
 
-        let (pci, pci_irqs, pid_debug_label_map, amls, gpe_scope_amls) = arch::generate_pci_root(
+        let (pci, pci_irqs, pid_debug_label_map, amls) = arch::generate_pci_root(
             pci_devices,
             &*irq_chip,
             mmio_bus.clone(),
@@ -1257,7 +1257,7 @@ impl arch::LinuxArch for X8664arch {
         )?;
 
         // Create customized SSDT table
-        let sdt = acpi::create_customize_ssdt(pci.clone(), amls, gpe_scope_amls);
+        let sdt = acpi::create_customize_ssdt(pci.clone(), amls);
         if let Some(sdt) = sdt {
             acpi_dev_resource.sdts.push(sdt);
         }

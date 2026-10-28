@@ -761,22 +761,21 @@ impl arch::LinuxArch for AArch64 {
             .into_iter()
             .map(|(dev, jail_orig)| (dev.into_pci_device().unwrap(), jail_orig))
             .collect();
-        let (pci, pci_irqs, mut pid_debug_label_map, _amls, _gpe_scope_amls) =
-            arch::generate_pci_root(
-                pci_devices,
-                &*irq_chip,
-                mmio_bus.clone(),
-                GuestAddress(arch_memory_layout.pci_cam.start),
-                8,
-                io_bus.clone(),
-                system_allocator,
-                &*vm,
-                (devices::AARCH64_GIC_NR_SPIS - AARCH64_IRQ_BASE) as usize,
-                None,
-                #[cfg(feature = "swap")]
-                swap_controller,
-            )
-            .map_err(Error::CreatePciRoot)?;
+        let (pci, pci_irqs, mut pid_debug_label_map, _amls) = arch::generate_pci_root(
+            pci_devices,
+            &*irq_chip,
+            mmio_bus.clone(),
+            GuestAddress(arch_memory_layout.pci_cam.start),
+            8,
+            io_bus.clone(),
+            system_allocator,
+            &*vm,
+            (devices::AARCH64_GIC_NR_SPIS - AARCH64_IRQ_BASE) as usize,
+            None,
+            #[cfg(feature = "swap")]
+            swap_controller,
+        )
+        .map_err(Error::CreatePciRoot)?;
 
         let pci_root = Arc::new(Mutex::new(pci));
         let pci_bus = Arc::new(Mutex::new(PciConfigMmio::new(pci_root.clone(), 8)));

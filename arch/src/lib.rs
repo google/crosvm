@@ -38,7 +38,6 @@ use devices::BusDeviceObj;
 use devices::BusError;
 use devices::BusResumeDevice;
 use devices::FwCfgParameters;
-use devices::GpeScope;
 use devices::HotPlugBus;
 use devices::IrqChip;
 use devices::IrqEventSource;
@@ -1109,7 +1108,6 @@ pub fn generate_pci_root(
         Vec<(PciAddress, u32, PciInterruptPin)>,
         BTreeMap<u32, String>,
         BTreeMap<PciAddress, Vec<u8>>,
-        BTreeMap<PciAddress, Vec<u8>>,
     ),
     DeviceRegistrationError,
 > {
@@ -1242,7 +1240,6 @@ pub fn generate_pci_root(
     };
 
     let mut amls = BTreeMap::new();
-    let mut gpe_scope_amls = BTreeMap::new();
     for (dev_idx, dev_value) in devices {
         #[cfg(any(target_os = "android", target_os = "linux"))]
         let (mut device, jail) = dev_value;
@@ -1277,7 +1274,6 @@ pub fn generate_pci_root(
                 );
             }
         }
-        let gpe_nr = device.set_gpe(resources);
 
         #[cfg(any(target_os = "android", target_os = "linux"))]
         let arced_dev: Arc<Mutex<dyn BusDevice>> = if let Some(jail) = jail {
@@ -1313,24 +1309,9 @@ pub fn generate_pci_root(
                 .insert(arced_dev.clone(), range.addr, range.size)
                 .map_err(DeviceRegistrationError::MmioInsert)?;
         }
-
-        if let Some(gpe_nr) = gpe_nr {
-            if let Some(acpi_path) = root.acpi_path(&address) {
-                let mut gpe_aml = Vec::new();
-
-                GpeScope {}.cast_to_aml_bytes(
-                    &mut gpe_aml,
-                    gpe_nr,
-                    format!("\\{acpi_path}").as_str(),
-                );
-                if !gpe_aml.is_empty() {
-                    gpe_scope_amls.insert(address, gpe_aml);
-                }
-            }
-        }
     }
 
-    Ok((root, pci_irqs, pid_labels, amls, gpe_scope_amls))
+    Ok((root, pci_irqs, pid_labels, amls))
 }
 
 /// Errors for image loading.

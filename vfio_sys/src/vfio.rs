@@ -15,22 +15,12 @@ use zerocopy::Immutable;
 use zerocopy::IntoBytes;
 use zerocopy::KnownLayout;
 
-// TODO(b/292077398): Upstream or remove ACPI notification forwarding support
-pub const VFIO_PCI_ACPI_NTFY_IRQ_INDEX: std::os::raw::c_uint = 5;
-
 #[repr(C)]
 #[derive(Debug, Default)]
 pub struct vfio_acpi_dsm {
     pub argsz: u32,
     pub padding: u32,
     pub args: __IncompleteArrayField<u8>,
-}
-
-#[repr(C)]
-#[derive(Debug, Default, Copy, Clone)]
-pub struct vfio_acpi_notify_eventfd {
-    pub notify_eventfd: i32,
-    pub reserved: u32,
 }
 
 #[repr(C)]
