@@ -667,8 +667,41 @@ impl Vm for GunyahVm {
         Err(Error::new(ENOTSUP))
     }
 
-    fn remove_memory_region(&self, _slot: MemSlot) -> Result<Box<dyn MappedRegion>> {
-        unimplemented!()
+    fn remove_memory_region(&self, slot: MemSlot) -> Result<Box<dyn MappedRegion>> {
+        let mut regions = self.mem_regions.lock();
+        let (mem_region, guest_addr) = regions.get(&slot).ok_or_else(|| Error::new(ENOENT))?;
+
+        let pgsz = pagesize() as u64;
+        // Must match the page-aligned size add_memory_region() registered.
+        let size = (mem_region.size() as u64).div_ceil(pgsz) * pgsz;
+        let range = gunyah_address_range {
+            guest_phys_addr: guest_addr.offset(),
+            size,
+        };
+
+        // Step 1: reclaim the region's content (parcel/folios).
+        // SAFETY: Safe because we know this is a Gunyah VM.
+        let ret = unsafe { ioctl_with_ref(self, GH_VM_RECLAIM_REGION, &range) };
+        if ret != 0 {
+            return errno_result();
+        }
+
+        // Step 2: erase+free the now-empty binding.
+        // SAFETY: Safe because we know this is a Gunyah VM.
+        unsafe {
+            set_user_memory_region(
+                &self.vm,
+                slot,
+                false,
+                guest_addr.offset(),
+                0,
+                std::ptr::null_mut(),
+            )?;
+        }
+
+        self.mem_slot_gaps.lock().push(Reverse(slot));
+        // This remove will always succeed because of the get() check above.
+        Ok(regions.remove(&slot).unwrap().0)
     }
 
     fn create_device(&self, _kind: DeviceKind) -> Result<SafeDescriptor> {
