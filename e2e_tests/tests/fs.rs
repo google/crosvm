@@ -556,3 +556,39 @@ fn vhost_user_fs_shared_dir_fd() {
         .unwrap();
     assert_eq!(out.stdout.trim(), "written from guest");
 }
+
+/// Tests `O_TMPFILE` on virtio-fs.
+///
+/// On 6.1+ kernels without `FUSE_TMPFILE` support in crosvm, `open(O_TMPFILE)` fails with
+/// `EOPNOTSUPP`.
+#[test]
+fn fs_tmpfile() {
+    let tag = "mtdtest";
+    let temp_dir = tempfile::tempdir().unwrap();
+
+    let config = Config::new().extra_args(vec![
+        "--shared-dir".to_string(),
+        format!(
+            "{}:{tag}:type=fs:cache=auto",
+            temp_dir.path().to_str().unwrap()
+        ),
+    ]);
+
+    let mut vm = TestVm::new(config).unwrap();
+
+    vm.exec_in_guest(&format!("mount -t virtiofs {tag} /mnt"))
+        .unwrap();
+
+    let flags = libc::O_TMPFILE | libc::O_RDWR | libc::O_CLOEXEC;
+    let eopnotsupp = libc::EOPNOTSUPP;
+    let cmd = format!(
+        "perl -MPOSIX -e '\
+            my $fd = POSIX::open(\"/mnt\", {flags}, 0666); \
+            if (defined $fd) {{ POSIX::close($fd); die \"unexpected success\\n\"; }} \
+            my $err = int($!); \
+            die \"unexpected errno: $err ($!)\\n\" unless $err == {eopnotsupp}; \
+            print \"EXPECTED_FAILURE: errno=$err\\n\";'"
+    );
+    let output = vm.exec_in_guest(&cmd).unwrap();
+    assert!(output.stdout.contains("EXPECTED_FAILURE"));
+}
