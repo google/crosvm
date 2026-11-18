@@ -65,10 +65,11 @@ fn compile_policies(out_dir: &Path, rewrote_policy_folder: &Path, compile_seccom
     fs::create_dir_all(out_dir.join(compiled_policy_folder_relative)).unwrap();
     let mut include_all_bytes = String::from("std::collections::HashMap::from([\n");
 
-    let entries = fs::read_dir(rewrote_policy_folder)
+    let mut entries = fs::read_dir(rewrote_policy_folder)
         .unwrap()
         .map(|ent| ent.unwrap())
         .collect::<Vec<_>>();
+    entries.sort_by_key(|ent| ent.file_name());
 
     let s = entries
         .par_iter()
