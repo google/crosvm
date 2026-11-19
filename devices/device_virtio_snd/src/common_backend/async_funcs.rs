@@ -49,6 +49,7 @@ use super::WorkerStatus;
 use crate::common::*;
 use crate::common_backend::stream_info::SetParams;
 use crate::common_backend::stream_info::StreamInfo;
+use crate::common_backend::stream_info::WorkerStatusSignal;
 use crate::common_backend::DirectionalStream;
 use crate::common_backend::PcmResponse;
 use crate::constants::*;
@@ -357,7 +358,7 @@ pub async fn start_pcm_worker(
     ex: Executor,
     dstream: DirectionalStream,
     mut desc_receiver: mpsc::UnboundedReceiver<DescriptorChain>,
-    status_mutex: Rc<AsyncRwLock<WorkerStatus>>,
+    status_signal: Rc<WorkerStatusSignal>,
     mut sender: mpsc::UnboundedSender<PcmResponse>,
     period_dur: Duration,
     card_index: usize,
@@ -368,7 +369,7 @@ pub async fn start_pcm_worker(
         ex,
         dstream,
         &mut desc_receiver,
-        &status_mutex,
+        &status_signal,
         &mut sender,
         period_dur,
         card_index,
@@ -376,7 +377,7 @@ pub async fn start_pcm_worker(
         release_signal,
     )
     .await;
-    *status_mutex.lock().await = WorkerStatus::Quit;
+    status_signal.set(WorkerStatus::Quit).await;
     if res.is_err() {
         error!(
             "[Card {}] pcm_worker error: {:#?}. Draining desc_receiver",
@@ -394,7 +395,7 @@ async fn pcm_worker_loop(
     ex: Executor,
     dstream: DirectionalStream,
     desc_receiver: &mut mpsc::UnboundedReceiver<DescriptorChain>,
-    status_mutex: &Rc<AsyncRwLock<WorkerStatus>>,
+    status_signal: &Rc<WorkerStatusSignal>,
     sender: &mut mpsc::UnboundedSender<PcmResponse>,
     period_dur: Duration,
     card_index: usize,
@@ -448,8 +449,8 @@ async fn pcm_worker_loop(
                 },
                 buf = next_buf => buf.map_err(Error::FetchBuffer)?,
             };
-            let worker_status = status_mutex.lock().await;
-            match *worker_status {
+            let worker_status = status_signal.get().await;
+            match worker_status {
                 WorkerStatus::Quit => {
                     drain_desc_receiver(desc_receiver, sender).await?;
                     if let Err(e) = write_data(dst_buf, None, buffer_writer).await {
@@ -500,7 +501,7 @@ async fn pcm_worker_loop(
             let mut stream_state = CaptureStreamState::Stopped;
             let res = async {
                 loop {
-                    let current_status = *status_mutex.lock().await;
+                    let current_status = status_signal.get().await;
                     update_capture_stream_state(
                         buffer_reader.as_mut(),
                         &mut stream_state,
@@ -512,22 +513,14 @@ async fn pcm_worker_loop(
                         break Ok(());
                     }
                     if current_status == WorkerStatus::Pause {
-                        let sleep_fut = TimerAsync::sleep(&ex, period_dur).fuse();
-                        pin_mut!(sleep_fut);
+                        let wait_fut = status_signal.wait_while_paused().fuse();
+                        pin_mut!(wait_fut);
                         select! {
                             _ = on_release => {
                                 drain_desc_receiver(desc_receiver, sender).await?;
                                 break Ok(());
                             },
-                            res = sleep_fut => {
-                                if let Err(e) = res {
-                                    error!(
-                                        "[Card {}] Error on sleep while capture stream paused: {}",
-                                        card_index, e
-                                    );
-                                }
-                                continue;
-                            },
+                            _ = wait_fut => continue,
                         };
                     }
 
@@ -542,7 +535,7 @@ async fn pcm_worker_loop(
                         buf = next_buf => buf.map_err(Error::FetchBuffer)?,
                     };
 
-                    let worker_status = *status_mutex.lock().await;
+                    let worker_status = status_signal.get().await;
                     match worker_status {
                         WorkerStatus::Quit => {
                             drain_desc_receiver(desc_receiver, sender).await?;
@@ -788,7 +781,7 @@ pub async fn handle_pcm_queue(
         match stream_info.sender.as_ref() {
             Some(mut s) => {
                 s.send(desc_chain).await.map_err(Error::MpscSend)?;
-                if *stream_info.status_mutex.lock().await == WorkerStatus::Quit {
+                if stream_info.status_signal.get().await == WorkerStatus::Quit {
                     // If sender channel is still intact but worker status is quit,
                     // the worker quitted unexpectedly. Return error to request a reset.
                     return Err(Error::PCMWorkerQuittedUnexpectedly);

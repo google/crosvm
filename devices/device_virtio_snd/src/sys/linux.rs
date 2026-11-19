@@ -835,12 +835,14 @@ mod capture_tests {
             let mut log = self.shared.log();
             log.create_count += 1;
             log.active_streams += 1;
+            // Pace periods at <= 1 ms so a running PCM worker yields to the executor without
+            // delaying teardown in tests that configure a multi-second StreamInfo period.
+            let paced_rate = frame_rate.max((buffer_size * 1000) as u32);
             Ok((
                 Box::new(NoopStreamControl::new()),
                 Box::new(CountingCaptureStream {
                     shared: self.shared.clone(),
-                    // Paces periods, so a running PCM worker yields to the executor.
-                    inner: NoopCaptureStream::new(num_channels, format, frame_rate, buffer_size),
+                    inner: NoopCaptureStream::new(num_channels, format, paced_rate, buffer_size),
                 }),
             ))
         }
@@ -930,7 +932,12 @@ mod capture_tests {
         assert!(met, "timed out waiting for condition");
     }
 
-    fn new_prepared_capture_stream(ex: &Executor, shared: &Shared) -> StreamInfo {
+    fn new_prepared_capture_stream_with_period(
+        ex: &Executor,
+        shared: &Shared,
+        frame_rate: u32,
+        period_bytes: usize,
+    ) -> StreamInfo {
         let mut stream = StreamInfo::builder(
             Arc::new(Box::new(CountingStreamSourceGenerator(shared.clone()))),
             0,
@@ -939,9 +946,9 @@ mod capture_tests {
         ex.run_until(stream.set_params(SetParams {
             channels: CHANNELS as u8,
             format: FORMAT,
-            frame_rate: FRAME_RATE,
-            buffer_bytes: PERIOD_BYTES * 4,
-            period_bytes: PERIOD_BYTES,
+            frame_rate,
+            buffer_bytes: period_bytes * 4,
+            period_bytes,
             dir: VIRTIO_SND_D_INPUT,
         }))
         .unwrap()
@@ -953,6 +960,10 @@ mod capture_tests {
             .unwrap();
         assert_eq!(stream.state, VIRTIO_SND_R_PCM_PREPARE);
         stream
+    }
+
+    fn new_prepared_capture_stream(ex: &Executor, shared: &Shared) -> StreamInfo {
+        new_prepared_capture_stream_with_period(ex, shared, FRAME_RATE, PERIOD_BYTES)
     }
 
     #[test]
@@ -1123,5 +1134,68 @@ mod capture_tests {
         let log = shared.log();
         assert_eq!(log.stop_count, 0);
         assert_eq!(log.events, ["stream_start", "stream_drop", "source_drop"]);
+    }
+
+    #[test]
+    fn test_paused_capture_worker_wakes_immediately_on_release() {
+        use futures::pin_mut;
+        use futures::select;
+        use futures::FutureExt;
+
+        let ex = Executor::new().unwrap();
+        let shared = Shared::default();
+        // 10 s period => on_release's 2-period fallback timeout would take 20 s if
+        // release_worker() failed to wake the Condvar.
+        let mut stream =
+            new_prepared_capture_stream_with_period(&ex, &shared, 8000, 8000 * 10 * FRAME_SIZE);
+
+        // Let the worker park on status_signal.
+        ex.run_until(TimerAsync::sleep(&ex, Duration::from_millis(5)))
+            .unwrap()
+            .unwrap();
+        assert_eq!(shared.log().create_count, 0);
+
+        let released = ex
+            .run_until(async {
+                let release_fut = stream.release().fuse();
+                let timeout_fut = TimerAsync::sleep(&ex, Duration::from_secs(1)).fuse();
+                pin_mut!(release_fut, timeout_fut);
+                select! {
+                    res = release_fut => {
+                        res.unwrap();
+                        true
+                    }
+                    _ = timeout_fut => false,
+                }
+            })
+            .unwrap();
+        assert!(
+            released,
+            "paused capture worker did not wake promptly on release"
+        );
+        assert_eq!(shared.log().create_count, 0);
+    }
+
+    #[test]
+    fn test_paused_capture_worker_wakes_immediately_on_start() {
+        let ex = Executor::new().unwrap();
+        let shared = Shared::default();
+        // 10 s period blows past wait_until's ~2 s budget if StreamInfo::start() fails to
+        // wake the Condvar or the worker polls a period timer.
+        let mut stream =
+            new_prepared_capture_stream_with_period(&ex, &shared, 8000, 8000 * 10 * FRAME_SIZE);
+
+        // Let the worker park on status_signal.
+        ex.run_until(TimerAsync::sleep(&ex, Duration::from_millis(5)))
+            .unwrap()
+            .unwrap();
+        assert_eq!(shared.log().create_count, 0);
+
+        ex.run_until(stream.start()).unwrap().unwrap();
+        wait_until(&ex, &shared, |log| log.active_streams == 1);
+
+        ex.run_until(stream.stop()).unwrap().unwrap();
+        ex.run_until(stream.release()).unwrap().unwrap();
+        assert_eq!(shared.log().active_streams, 0);
     }
 }

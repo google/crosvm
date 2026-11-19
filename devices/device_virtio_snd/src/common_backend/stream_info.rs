@@ -96,6 +96,46 @@ impl StreamInfoBuilder {
     }
 }
 
+/// Shared PCM worker status paired with a [`Condvar`] to wake paused workers on transitions.
+pub struct WorkerStatusSignal {
+    status: AsyncRwLock<WorkerStatus>,
+    cvar: Condvar,
+}
+
+impl WorkerStatusSignal {
+    pub fn new(status: WorkerStatus) -> Self {
+        Self {
+            status: AsyncRwLock::new(status),
+            cvar: Condvar::new(),
+        }
+    }
+
+    pub async fn get(&self) -> WorkerStatus {
+        *self.status.lock().await
+    }
+
+    pub async fn set(&self, new_status: WorkerStatus) {
+        let mut status = self.status.lock().await;
+        *status = new_status;
+        self.cvar.notify_all();
+    }
+
+    pub async fn set_unless_already_quit(&self, new_status: WorkerStatus) {
+        let mut status = self.status.lock().await;
+        if *status != WorkerStatus::Quit {
+            *status = new_status;
+            self.cvar.notify_all();
+        }
+    }
+
+    pub async fn wait_while_paused(&self) {
+        let mut status = self.status.lock().await;
+        while *status == WorkerStatus::Pause {
+            status = self.cvar.wait(status).await;
+        }
+    }
+}
+
 /// StreamInfo represents a virtio snd stream.
 ///
 /// To create a StreamInfo, see [`StreamInfo::builder()`] and [`StreamInfoBuilder::build()`].
@@ -118,7 +158,7 @@ pub struct StreamInfo {
     pub just_reset: bool,
 
     // Worker related
-    pub status_mutex: Rc<AsyncRwLock<WorkerStatus>>,
+    pub status_signal: Rc<WorkerStatusSignal>,
     pub sender: Option<mpsc::UnboundedSender<DescriptorChain>>,
     worker_future: Option<Box<dyn Future<Output = Result<(), Error>> + Unpin>>,
     release_signal: Option<Rc<(AsyncRwLock<bool>, Condvar)>>, // Signal worker on release
@@ -198,7 +238,7 @@ impl From<StreamInfoBuilder> for StreamInfo {
             state: 0,
             effects: builder.effects,
             just_reset: false,
-            status_mutex: Rc::new(AsyncRwLock::new(WorkerStatus::Pause)),
+            status_signal: Rc::new(WorkerStatusSignal::new(WorkerStatus::Pause)),
             sender: None,
             worker_future: None,
             release_signal: None,
@@ -323,7 +363,7 @@ impl StreamInfo {
         self.sender = Some(sender);
         self.state = VIRTIO_SND_R_PCM_PREPARE;
 
-        self.status_mutex = Rc::new(AsyncRwLock::new(WorkerStatus::Pause));
+        self.status_signal = Rc::new(WorkerStatusSignal::new(WorkerStatus::Pause));
         let period_dur = Duration::from_secs_f64(
             self.period_bytes as f64 / frame_size as f64 / self.frame_rate as f64,
         );
@@ -333,7 +373,7 @@ impl StreamInfo {
             ex.clone(),
             stream_objects.stream,
             receiver,
-            self.status_mutex.clone(),
+            self.status_signal.clone(),
             stream_objects.pcm_sender,
             period_dur,
             self.card_index,
@@ -360,10 +400,9 @@ impl StreamInfo {
             return Err(Error::OperationNotSupported);
         }
         self.state = VIRTIO_SND_R_PCM_START;
-        let mut status = self.status_mutex.lock().await;
-        if *status != WorkerStatus::Quit {
-            *status = WorkerStatus::Running;
-        }
+        self.status_signal
+            .set_unless_already_quit(WorkerStatus::Running)
+            .await;
         Ok(())
     }
 
@@ -382,10 +421,9 @@ impl StreamInfo {
             return Err(Error::OperationNotSupported);
         }
         self.state = VIRTIO_SND_R_PCM_STOP;
-        let mut status = self.status_mutex.lock().await;
-        if *status != WorkerStatus::Quit {
-            *status = WorkerStatus::Pause;
-        }
+        self.status_signal
+            .set_unless_already_quit(WorkerStatus::Pause)
+            .await;
         Ok(())
     }
 
@@ -410,7 +448,7 @@ impl StreamInfo {
     }
 
     async fn release_worker(&mut self) {
-        *self.status_mutex.lock().await = WorkerStatus::Quit;
+        self.status_signal.set(WorkerStatus::Quit).await;
         if let Some(s) = self.sender.take() {
             s.close_channel();
         }
