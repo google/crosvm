@@ -423,6 +423,32 @@ async fn pcm_worker_loop(
             {
                 sys_direction_output = sys_direction_output; // unused_mut workaround
             }
+            #[cfg(any(target_os = "android", target_os = "linux"))]
+            {
+                let current_status = status_signal.get().await;
+                match current_status {
+                    WorkerStatus::Running => {
+                        sys_direction_output.async_playback_buffer_stream.start();
+                    }
+                    WorkerStatus::Pause => {
+                        sys_direction_output.async_playback_buffer_stream.stop();
+                        let wait_fut = status_signal.wait_while_paused().fuse();
+                        pin_mut!(wait_fut);
+                        select! {
+                            _ = on_release => {
+                                drain_desc_receiver(desc_receiver, sender).await?;
+                                break Ok(());
+                            },
+                            _ = wait_fut => continue,
+                        }
+                    }
+                    WorkerStatus::Quit => {
+                        sys_direction_output.async_playback_buffer_stream.stop();
+                        drain_desc_receiver(desc_receiver, sender).await?;
+                        break Ok(());
+                    }
+                }
+            }
             #[cfg(windows)]
             let (mut stream, mut buffer_writer_lock) = (
                 sys_direction_output

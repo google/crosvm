@@ -25,8 +25,10 @@ use async_trait::async_trait;
 use audio_streams::capture::AsyncCaptureBuffer;
 use audio_streams::capture::AsyncCaptureBufferStream;
 use audio_streams::capture::NoopCaptureStream;
+use audio_streams::AsyncPlaybackBuffer;
 use audio_streams::AsyncPlaybackBufferStream;
 use audio_streams::BoxError;
+use audio_streams::NoopStream;
 use audio_streams::SampleFormat;
 use audio_streams::StreamEffect;
 use audio_streams::StreamSource;
@@ -78,7 +80,7 @@ pub(crate) type SysAudioStreamSource = Box<dyn StreamSource>;
 pub(crate) type SysBufferReader = UnixBufferReader;
 
 pub struct SysDirectionOutput {
-    pub async_playback_buffer_stream: Box<dyn audio_streams::AsyncPlaybackBufferStream>,
+    pub(crate) async_playback_buffer_stream: UnixPlaybackStream,
     pub buffer_writer: Box<dyn PlaybackBufferWriter>,
 }
 
@@ -332,28 +334,6 @@ impl StreamInfo {
     /// `period_bytes` in virtio-snd device (or ALSA) indicates the device transmits (or
     /// consumes) for each PCM message.
     /// Therefore, `buffer_size` in `audio_streams` == `period_bytes` in virtio-snd.
-    async fn set_up_async_playback_stream(
-        &mut self,
-        frame_size: usize,
-        ex: &Executor,
-    ) -> Result<Box<dyn AsyncPlaybackBufferStream>, Error> {
-        Ok(self
-            .stream_source
-            .as_mut()
-            .ok_or(Error::EmptyStreamSource)?
-            .async_new_async_playback_stream(
-                self.channels as usize,
-                self.format,
-                self.frame_rate,
-                // See (*)
-                self.period_bytes / frame_size,
-                ex,
-            )
-            .await
-            .map_err(Error::CreateStream)?
-            .1)
-    }
-
     pub(crate) async fn set_up_async_capture_stream(
         &mut self,
         frame_size: usize,
@@ -378,10 +358,22 @@ impl StreamInfo {
     pub(crate) async fn create_directionstream_output(
         &mut self,
         frame_size: usize,
-        ex: &Executor,
+        _ex: &Executor,
     ) -> Result<DirectionalStream, Error> {
-        let async_playback_buffer_stream =
-            self.set_up_async_playback_stream(frame_size, ex).await?;
+        // The host playback stream is created by UnixPlaybackStream once the stream is started,
+        // so that a PREPARE without START (e.g. a guest ALSA probe, after which the Linux
+        // virtio_snd driver never sends RELEASE) or a paused stream does not keep a host playback
+        // stream open.
+        let stream_source = self.stream_source.take().ok_or(Error::EmptyStreamSource)?;
+        let async_playback_buffer_stream = UnixPlaybackStream::new(
+            stream_source,
+            self.channels as usize,
+            self.format,
+            self.frame_rate,
+            // See (*)
+            self.period_bytes / frame_size,
+            self.card_index,
+        );
 
         let buffer_writer = UnixBufferWriter::new(self.period_bytes);
 
@@ -389,6 +381,111 @@ impl StreamInfo {
             async_playback_buffer_stream,
             buffer_writer: Box::new(buffer_writer),
         }))
+    }
+}
+
+/// State of the host playback stream owned by [`UnixPlaybackStream`].
+enum UnixPlaybackStreamState {
+    /// No host playback stream. This is the initial state and the state after `stop()`.
+    Stopped,
+    /// `start()` was called. The host playback stream is created on the next playback period.
+    Starting,
+    /// The host playback stream is open.
+    Started(Box<dyn AsyncPlaybackBufferStream>),
+    /// Creating the host playback stream failed. Paced silence is played until `stop()`.
+    StartFailed(NoopStream),
+}
+
+/// Manages a host playback stream that is only open between `start()` and `stop()`, so that a
+/// PREPARE without START (e.g. a guest ALSA probe, after which the Linux virtio_snd driver never
+/// sends RELEASE) or a paused stream does not keep host audio hardware awake.
+pub(crate) struct UnixPlaybackStream {
+    // Declared before `stream_source` so that an open playback stream is dropped before its
+    // source.
+    state: UnixPlaybackStreamState,
+    stream_source: SysAudioStreamSource,
+    num_channels: usize,
+    format: SampleFormat,
+    frame_rate: u32,
+    period_frames: usize,
+    card_index: usize,
+}
+
+impl UnixPlaybackStream {
+    fn new(
+        stream_source: SysAudioStreamSource,
+        num_channels: usize,
+        format: SampleFormat,
+        frame_rate: u32,
+        period_frames: usize,
+        card_index: usize,
+    ) -> Self {
+        UnixPlaybackStream {
+            state: UnixPlaybackStreamState::Stopped,
+            stream_source,
+            num_channels,
+            format,
+            frame_rate,
+            period_frames,
+            card_index,
+        }
+    }
+
+    pub(crate) async fn next_playback_buffer<'a>(
+        &'a mut self,
+        ex: &Executor,
+    ) -> Result<AsyncPlaybackBuffer<'a>, BoxError> {
+        // Only open the host playback stream after start().
+        if matches!(self.state, UnixPlaybackStreamState::Starting) {
+            self.state = match self
+                .stream_source
+                .async_new_async_playback_stream(
+                    self.num_channels,
+                    self.format,
+                    self.frame_rate,
+                    self.period_frames,
+                    ex,
+                )
+                .await
+            {
+                Ok((_, async_stream)) => UnixPlaybackStreamState::Started(async_stream),
+                Err(e) => {
+                    error!(
+                        "[Card {}] Failed to create playback stream, playing silence: {}",
+                        self.card_index, e
+                    );
+                    UnixPlaybackStreamState::StartFailed(NoopStream::new(
+                        self.num_channels,
+                        self.format,
+                        self.frame_rate,
+                        self.period_frames,
+                    ))
+                }
+            };
+        }
+
+        match &mut self.state {
+            UnixPlaybackStreamState::Started(async_stream) => {
+                async_stream.next_playback_buffer(ex).await
+            }
+            UnixPlaybackStreamState::StartFailed(noop_stream) => {
+                noop_stream.next_playback_buffer(ex).await
+            }
+            UnixPlaybackStreamState::Stopped | UnixPlaybackStreamState::Starting => {
+                Err("playback stream is not started".into())
+            }
+        }
+    }
+
+    pub(crate) fn start(&mut self) {
+        // Don't replace an open stream, and don't retry a failed one until stop().
+        if matches!(self.state, UnixPlaybackStreamState::Stopped) {
+            self.state = UnixPlaybackStreamState::Starting;
+        }
+    }
+
+    pub(crate) fn stop(&mut self) {
+        self.state = UnixPlaybackStreamState::Stopped;
     }
 }
 
@@ -733,7 +830,7 @@ mod tests {
 }
 
 #[cfg(test)]
-mod capture_tests {
+mod stream_lifecycle_tests {
     use std::io::Read;
     use std::sync::atomic::AtomicBool;
     use std::sync::atomic::Ordering;
@@ -753,6 +850,7 @@ mod capture_tests {
     use super::*;
     use crate::common_backend::stream_info::SetParams;
     use crate::constants::VIRTIO_SND_D_INPUT;
+    use crate::constants::VIRTIO_SND_D_OUTPUT;
     use crate::constants::VIRTIO_SND_R_PCM_PREPARE;
 
     const CHANNELS: usize = 2;
@@ -796,7 +894,7 @@ mod capture_tests {
         }
     }
 
-    /// Stream source that records capture stream creation and its own drop.
+    /// Stream source that records playback and capture stream creation and its own drop.
     struct CountingStreamSource {
         shared: Shared,
         inner: NoopStreamSource,
@@ -818,6 +916,34 @@ mod capture_tests {
         ) -> Result<(Box<dyn StreamControl>, Box<dyn PlaybackBufferStream>), BoxError> {
             self.inner
                 .new_playback_stream(num_channels, format, frame_rate, buffer_size)
+        }
+
+        fn new_async_playback_stream(
+            &mut self,
+            num_channels: usize,
+            format: SampleFormat,
+            frame_rate: u32,
+            buffer_size: usize,
+            _ex: &dyn AudioStreamsExecutor,
+        ) -> Result<(Box<dyn StreamControl>, Box<dyn AsyncPlaybackBufferStream>), BoxError>
+        {
+            if self.shared.fail_create.load(Ordering::SeqCst) {
+                return Err("create failed".into());
+            }
+            let mut log = self.shared.log();
+            log.create_count += 1;
+            log.active_streams += 1;
+            log.events.push("stream_create");
+            // Pace periods at <= 1 ms so a running PCM worker yields to the executor without
+            // delaying teardown in tests that configure a multi-second StreamInfo period.
+            let paced_rate = frame_rate.max((buffer_size * 1000) as u32);
+            Ok((
+                Box::new(NoopStreamControl::new()),
+                Box::new(CountingPlaybackStream {
+                    shared: self.shared.clone(),
+                    inner: NoopStream::new(num_channels, format, paced_rate, buffer_size),
+                }),
+            ))
         }
 
         fn new_async_capture_stream(
@@ -845,6 +971,30 @@ mod capture_tests {
                     inner: NoopCaptureStream::new(num_channels, format, paced_rate, buffer_size),
                 }),
             ))
+        }
+    }
+
+    /// Playback stream that records its drop.
+    struct CountingPlaybackStream {
+        shared: Shared,
+        inner: NoopStream,
+    }
+
+    impl Drop for CountingPlaybackStream {
+        fn drop(&mut self) {
+            let mut log = self.shared.log();
+            log.active_streams -= 1;
+            log.events.push("stream_drop");
+        }
+    }
+
+    #[async_trait(?Send)]
+    impl AsyncPlaybackBufferStream for CountingPlaybackStream {
+        async fn next_playback_buffer<'a>(
+            &'a mut self,
+            ex: &dyn AudioStreamsExecutor,
+        ) -> Result<AsyncPlaybackBuffer<'a>, BoxError> {
+            AsyncPlaybackBufferStream::next_playback_buffer(&mut self.inner, ex).await
         }
     }
 
@@ -932,9 +1082,10 @@ mod capture_tests {
         assert!(met, "timed out waiting for condition");
     }
 
-    fn new_prepared_capture_stream_with_period(
+    fn new_prepared_stream_with_period(
         ex: &Executor,
         shared: &Shared,
+        dir: u8,
         frame_rate: u32,
         period_bytes: usize,
     ) -> StreamInfo {
@@ -949,7 +1100,7 @@ mod capture_tests {
             frame_rate,
             buffer_bytes: period_bytes * 4,
             period_bytes,
-            dir: VIRTIO_SND_D_INPUT,
+            dir,
         }))
         .unwrap()
         .unwrap();
@@ -962,15 +1113,15 @@ mod capture_tests {
         stream
     }
 
-    fn new_prepared_capture_stream(ex: &Executor, shared: &Shared) -> StreamInfo {
-        new_prepared_capture_stream_with_period(ex, shared, FRAME_RATE, PERIOD_BYTES)
+    fn new_prepared_stream(ex: &Executor, shared: &Shared, dir: u8) -> StreamInfo {
+        new_prepared_stream_with_period(ex, shared, dir, FRAME_RATE, PERIOD_BYTES)
     }
 
     #[test]
     fn test_prepare_without_start_does_not_open_capture_stream() {
         let ex = Executor::new().unwrap();
         let shared = Shared::default();
-        let mut stream = new_prepared_capture_stream(&ex, &shared);
+        let mut stream = new_prepared_stream(&ex, &shared, VIRTIO_SND_D_INPUT);
 
         // Let the PCM worker run for a few periods.
         ex.run_until(TimerAsync::sleep(&ex, Duration::from_millis(10)))
@@ -988,7 +1139,7 @@ mod capture_tests {
     fn test_stream_info_capture_opens_on_start_closes_on_stop() {
         let ex = Executor::new().unwrap();
         let shared = Shared::default();
-        let mut stream = new_prepared_capture_stream(&ex, &shared);
+        let mut stream = new_prepared_stream(&ex, &shared, VIRTIO_SND_D_INPUT);
 
         ex.run_until(stream.start()).unwrap().unwrap();
         wait_until(&ex, &shared, |log| log.active_streams == 1);
@@ -1136,66 +1287,268 @@ mod capture_tests {
         assert_eq!(log.events, ["stream_start", "stream_drop", "source_drop"]);
     }
 
+    fn new_playback_stream(shared: &Shared) -> UnixPlaybackStream {
+        UnixPlaybackStream::new(
+            Box::new(CountingStreamSource {
+                shared: shared.clone(),
+                inner: NoopStreamSource::new(),
+            }),
+            CHANNELS,
+            FORMAT,
+            FRAME_RATE,
+            PERIOD_FRAMES,
+            0,
+        )
+    }
+
+    /// Writes one playback period of zeros and returns the byte count written.
+    fn write_period(ex: &Executor, stream: &mut UnixPlaybackStream) -> Result<usize, BoxError> {
+        ex.run_until(async {
+            let mut buf = stream.next_playback_buffer(ex).await?;
+            let n = buf.copy_from(&mut std::io::repeat(0).take(PERIOD_BYTES as u64))?;
+            buf.commit().await;
+            Ok::<_, BoxError>(n)
+        })
+        .unwrap()
+    }
+
     #[test]
-    fn test_paused_capture_worker_wakes_immediately_on_release() {
+    fn test_prepare_without_start_does_not_open_playback_stream() {
+        let ex = Executor::new().unwrap();
+        let shared = Shared::default();
+        let mut stream = new_prepared_stream(&ex, &shared, VIRTIO_SND_D_OUTPUT);
+
+        // Let the PCM worker run for a few periods.
+        ex.run_until(TimerAsync::sleep(&ex, Duration::from_millis(10)))
+            .unwrap()
+            .unwrap();
+        assert_eq!(shared.log().create_count, 0);
+
+        ex.run_until(stream.release()).unwrap().unwrap();
+        let log = shared.log();
+        assert_eq!(log.create_count, 0);
+        assert_eq!(log.events, ["source_drop"]);
+    }
+
+    #[test]
+    fn test_stream_info_playback_opens_on_start_closes_on_stop() {
+        let ex = Executor::new().unwrap();
+        let shared = Shared::default();
+        let mut stream = new_prepared_stream(&ex, &shared, VIRTIO_SND_D_OUTPUT);
+
+        ex.run_until(stream.start()).unwrap().unwrap();
+        wait_until(&ex, &shared, |log| log.active_streams == 1);
+        assert_eq!(shared.log().create_count, 1);
+
+        ex.run_until(stream.stop()).unwrap().unwrap();
+        wait_until(&ex, &shared, |log| log.active_streams == 0);
+
+        // START after STOP, without a new PREPARE, opens a new stream.
+        ex.run_until(stream.start()).unwrap().unwrap();
+        wait_until(&ex, &shared, |log| log.active_streams == 1);
+        assert_eq!(shared.log().create_count, 2);
+
+        ex.run_until(stream.stop()).unwrap().unwrap();
+        ex.run_until(stream.release()).unwrap().unwrap();
+        let log = shared.log();
+        assert_eq!(log.active_streams, 0);
+        assert_eq!(log.events.last(), Some(&"source_drop"));
+    }
+
+    #[test]
+    fn test_playback_stream_period_while_stopped_errors_without_opening() {
+        let ex = Executor::new().unwrap();
+        let shared = Shared::default();
+        let mut stream = new_playback_stream(&shared);
+        assert!(matches!(stream.state, UnixPlaybackStreamState::Stopped));
+
+        assert!(write_period(&ex, &mut stream).is_err());
+        assert!(matches!(stream.state, UnixPlaybackStreamState::Stopped));
+        assert_eq!(shared.log().create_count, 0);
+    }
+
+    #[test]
+    fn test_playback_stream_lazy_lifecycle_start_period_stop() {
+        let ex = Executor::new().unwrap();
+        let shared = Shared::default();
+        let mut stream = new_playback_stream(&shared);
+        assert!(matches!(stream.state, UnixPlaybackStreamState::Stopped));
+
+        stream.start();
+        assert!(matches!(stream.state, UnixPlaybackStreamState::Starting));
+        // The stream is only created on the first period.
+        assert_eq!(shared.log().create_count, 0);
+
+        for _ in 0..3 {
+            let n = write_period(&ex, &mut stream).unwrap();
+            assert_eq!(n, PERIOD_BYTES);
+        }
+        assert!(matches!(stream.state, UnixPlaybackStreamState::Started(_)));
+        {
+            let log = shared.log();
+            assert_eq!(log.create_count, 1);
+            assert_eq!(log.active_streams, 1);
+        }
+
+        stream.stop();
+        assert!(matches!(stream.state, UnixPlaybackStreamState::Stopped));
+        let log = shared.log();
+        assert_eq!(log.active_streams, 0);
+        assert_eq!(log.events, ["stream_create", "stream_drop"]);
+    }
+
+    #[test]
+    fn test_playback_stream_start_is_idempotent() {
+        let ex = Executor::new().unwrap();
+        let shared = Shared::default();
+        let mut stream = new_playback_stream(&shared);
+
+        stream.start();
+        write_period(&ex, &mut stream).unwrap();
+        stream.start();
+        write_period(&ex, &mut stream).unwrap();
+
+        let log = shared.log();
+        assert_eq!(log.create_count, 1);
+    }
+
+    #[test]
+    fn test_playback_stream_restart_reuses_source() {
+        let ex = Executor::new().unwrap();
+        let shared = Shared::default();
+        let mut stream = new_playback_stream(&shared);
+
+        for _ in 0..2 {
+            stream.start();
+            write_period(&ex, &mut stream).unwrap();
+            stream.stop();
+        }
+
+        let log = shared.log();
+        assert_eq!(log.create_count, 2);
+        assert_eq!(log.active_streams, 0);
+        assert!(!log.events.contains(&"source_drop"));
+    }
+
+    #[test]
+    fn test_playback_stream_create_failure_falls_back_to_silence() {
+        let ex = Executor::new().unwrap();
+        let shared = Shared::default();
+        let mut stream = new_playback_stream(&shared);
+
+        shared.fail_create.store(true, Ordering::SeqCst);
+        stream.start();
+        assert!(matches!(stream.state, UnixPlaybackStreamState::Starting));
+        for _ in 0..2 {
+            let n = write_period(&ex, &mut stream).unwrap();
+            assert_eq!(n, PERIOD_BYTES);
+        }
+        assert!(matches!(
+            stream.state,
+            UnixPlaybackStreamState::StartFailed(_)
+        ));
+        assert_eq!(shared.log().create_count, 0);
+
+        // Repeated start() calls while StartFailed do not retry until stop().
+        shared.fail_create.store(false, Ordering::SeqCst);
+        stream.start();
+        write_period(&ex, &mut stream).unwrap();
+        assert!(matches!(
+            stream.state,
+            UnixPlaybackStreamState::StartFailed(_)
+        ));
+        assert_eq!(shared.log().create_count, 0);
+
+        // The next STOP -> START retries.
+        stream.stop();
+        assert!(matches!(stream.state, UnixPlaybackStreamState::Stopped));
+        stream.start();
+        assert!(matches!(stream.state, UnixPlaybackStreamState::Starting));
+        write_period(&ex, &mut stream).unwrap();
+        assert!(matches!(stream.state, UnixPlaybackStreamState::Started(_)));
+        let log = shared.log();
+        assert_eq!(log.create_count, 1);
+        assert_eq!(log.active_streams, 1);
+    }
+
+    #[test]
+    fn test_playback_stream_drop_while_started_drops_stream_before_source() {
+        let ex = Executor::new().unwrap();
+        let shared = Shared::default();
+        let mut stream = new_playback_stream(&shared);
+
+        stream.start();
+        write_period(&ex, &mut stream).unwrap();
+        drop(stream);
+
+        let log = shared.log();
+        assert_eq!(log.events, ["stream_create", "stream_drop", "source_drop"]);
+    }
+
+    #[test]
+    fn test_paused_worker_wakes_immediately_on_release() {
         use futures::pin_mut;
         use futures::select;
         use futures::FutureExt;
 
         let ex = Executor::new().unwrap();
-        let shared = Shared::default();
-        // 10 s period => on_release's 2-period fallback timeout would take 20 s if
-        // release_worker() failed to wake the Condvar.
-        let mut stream =
-            new_prepared_capture_stream_with_period(&ex, &shared, 8000, 8000 * 10 * FRAME_SIZE);
+        for dir in [VIRTIO_SND_D_OUTPUT, VIRTIO_SND_D_INPUT] {
+            let shared = Shared::default();
+            // 10 s period => on_release's 2-period fallback timeout would take 20 s if
+            // release_worker() failed to wake the Condvar.
+            let mut stream =
+                new_prepared_stream_with_period(&ex, &shared, dir, 8000, 8000 * 10 * FRAME_SIZE);
 
-        // Let the worker park on status_signal.
-        ex.run_until(TimerAsync::sleep(&ex, Duration::from_millis(5)))
-            .unwrap()
-            .unwrap();
-        assert_eq!(shared.log().create_count, 0);
+            // Let the worker park on status_signal.
+            ex.run_until(TimerAsync::sleep(&ex, Duration::from_millis(5)))
+                .unwrap()
+                .unwrap();
+            assert_eq!(shared.log().create_count, 0);
 
-        let released = ex
-            .run_until(async {
-                let release_fut = stream.release().fuse();
-                let timeout_fut = TimerAsync::sleep(&ex, Duration::from_secs(1)).fuse();
-                pin_mut!(release_fut, timeout_fut);
-                select! {
-                    res = release_fut => {
-                        res.unwrap();
-                        true
+            let released = ex
+                .run_until(async {
+                    let release_fut = stream.release().fuse();
+                    let timeout_fut = TimerAsync::sleep(&ex, Duration::from_secs(1)).fuse();
+                    pin_mut!(release_fut, timeout_fut);
+                    select! {
+                        res = release_fut => {
+                            res.unwrap();
+                            true
+                        }
+                        _ = timeout_fut => false,
                     }
-                    _ = timeout_fut => false,
-                }
-            })
-            .unwrap();
-        assert!(
-            released,
-            "paused capture worker did not wake promptly on release"
-        );
-        assert_eq!(shared.log().create_count, 0);
+                })
+                .unwrap();
+            assert!(
+                released,
+                "paused worker (dir={dir}) did not wake promptly on release"
+            );
+            assert_eq!(shared.log().create_count, 0);
+        }
     }
 
     #[test]
-    fn test_paused_capture_worker_wakes_immediately_on_start() {
+    fn test_paused_worker_wakes_immediately_on_start() {
         let ex = Executor::new().unwrap();
-        let shared = Shared::default();
-        // 10 s period blows past wait_until's ~2 s budget if StreamInfo::start() fails to
-        // wake the Condvar or the worker polls a period timer.
-        let mut stream =
-            new_prepared_capture_stream_with_period(&ex, &shared, 8000, 8000 * 10 * FRAME_SIZE);
+        for dir in [VIRTIO_SND_D_OUTPUT, VIRTIO_SND_D_INPUT] {
+            let shared = Shared::default();
+            // 10 s period blows past wait_until's ~2 s budget if StreamInfo::start() fails to
+            // wake the Condvar or the worker polls a period timer.
+            let mut stream =
+                new_prepared_stream_with_period(&ex, &shared, dir, 8000, 8000 * 10 * FRAME_SIZE);
 
-        // Let the worker park on status_signal.
-        ex.run_until(TimerAsync::sleep(&ex, Duration::from_millis(5)))
-            .unwrap()
-            .unwrap();
-        assert_eq!(shared.log().create_count, 0);
+            // Let the worker park on status_signal.
+            ex.run_until(TimerAsync::sleep(&ex, Duration::from_millis(5)))
+                .unwrap()
+                .unwrap();
+            assert_eq!(shared.log().create_count, 0);
 
-        ex.run_until(stream.start()).unwrap().unwrap();
-        wait_until(&ex, &shared, |log| log.active_streams == 1);
+            ex.run_until(stream.start()).unwrap().unwrap();
+            wait_until(&ex, &shared, |log| log.active_streams == 1);
 
-        ex.run_until(stream.stop()).unwrap().unwrap();
-        ex.run_until(stream.release()).unwrap().unwrap();
-        assert_eq!(shared.log().active_streams, 0);
+            ex.run_until(stream.stop()).unwrap().unwrap();
+            ex.run_until(stream.release()).unwrap().unwrap();
+            assert_eq!(shared.log().active_streams, 0);
+        }
     }
 }

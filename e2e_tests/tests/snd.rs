@@ -100,16 +100,37 @@ fn get_test_vm_config(temp_dir_path_str: &str, snd_args: Vec<String>) -> Config 
 
 fn compare_files(temp_dir: TempDir, golden_file_name: &str, output_file_name: &str) -> bool {
     // 1 second, 2 channels, 16 bit (2 byte) format, 48000 frame rate.
-    const BYTES_TO_COMPARE: usize = 1 * 2 * 2 * 48000;
-    // Skip the first buffer-size bytes as it's 0 pads.
-    const SKIP_OFFSET: usize = 48000;
+    const FRAME_SIZE: usize = 2 * 2;
+    const BYTES_TO_COMPARE: usize = FRAME_SIZE * 48000;
 
-    // Open the second file for reading
     let buf1 = fs::read(temp_dir.path().join(golden_file_name)).unwrap();
     let buf2 = fs::read(temp_dir.path().join(output_file_name)).unwrap();
+    let golden = &buf1[..BYTES_TO_COMPARE];
 
-    if buf1[..BYTES_TO_COMPARE] != buf2[SKIP_OFFSET..(SKIP_OFFSET + BYTES_TO_COMPARE)] {
-        println!("Files differ");
+    // Locate the start of played audio in `buf2`, tolerating any leading zero padding (for
+    // example, if an initial period underruns before guest tx buffers arrive).
+    let Some(golden_first_nz) = golden.iter().position(|&b| b != 0) else {
+        println!("Golden file is all zeros");
+        return false;
+    };
+    let Some(output_first_nz) = buf2.iter().position(|&b| b != 0) else {
+        println!("Output file is all zeros");
+        return false;
+    };
+    let Some(start_offset) = output_first_nz.checked_sub(golden_first_nz) else {
+        println!("Output starts earlier than golden audio");
+        return false;
+    };
+    if start_offset % FRAME_SIZE != 0 {
+        println!("Output start offset {start_offset} is not aligned to {FRAME_SIZE}-byte frames");
+        return false;
+    }
+
+    let output_slice = start_offset
+        .checked_add(BYTES_TO_COMPARE)
+        .and_then(|end| buf2.get(start_offset..end));
+    if output_slice != Some(golden) {
+        println!("Files differ (start_offset={start_offset})");
         return false;
     }
 
