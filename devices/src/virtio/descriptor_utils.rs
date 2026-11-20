@@ -9,10 +9,10 @@ use std::iter::FromIterator;
 use std::marker::PhantomData;
 use std::mem::size_of;
 use std::mem::MaybeUninit;
-use std::ptr::copy_nonoverlapping;
 use std::sync::Arc;
 
 use anyhow::Context;
+use base::volatile_copy_from_raw;
 use base::FileReadWriteAtVolatile;
 use base::FileReadWriteVolatile;
 use base::VolatileSlice;
@@ -212,7 +212,8 @@ impl Reader {
     pub fn peek_obj<T: FromBytes>(&self) -> io::Result<T> {
         let mut obj = MaybeUninit::uninit();
 
-        // SAFETY: We pass a valid pointer and size of `obj`.
+        // SAFETY: `obj` is a stack allocation valid for writes of `size_of::<T>()` bytes and
+        // cannot overlap guest memory in `self.mem`.
         let copied = unsafe {
             copy_regions_to_mut_ptr(
                 &self.mem,
@@ -461,11 +462,13 @@ impl Reader {
 ///
 /// # Safety
 ///
-/// The caller must ensure that it is safe to write `size` bytes of data into `dst`.
+/// * `dst` must be valid for writes of `size` bytes within a single allocation.
+/// * `[dst, dst + size)` must not overlap any region in `mem`.
 ///
 /// After the function returns, it is only safe to assume that the number of bytes indicated by the
 /// return value (which may be less than the requested `size`) have been initialized. Bytes beyond
 /// that point are not initialized by this function.
+#[deny(unsafe_op_in_unsafe_fn)]
 unsafe fn copy_regions_to_mut_ptr(
     mem: &GuestMemory,
     src: MemRegionIter,
@@ -485,10 +488,11 @@ unsafe fn copy_regions_to_mut_ptr(
             .get_slice_at_addr(GuestAddress(src_region.offset), count)
             .map_err(|_e| io::Error::from(io::ErrorKind::InvalidData))?;
 
-        // SAFETY: `get_slice_at_addr()` verified that the region points to valid memory, and
-        // the `count` calculation ensures we will write at most `size` bytes into `dst`.
+        // SAFETY: `get_slice_at_addr()` verified that `vslice` points to `count` valid guest
+        // bytes, `copied + count <= size` stays within `dst`, and the caller guarantees that `dst`
+        // does not overlap `mem`.
         unsafe {
-            copy_nonoverlapping(vslice.as_ptr(), dst.add(copied), count);
+            volatile_copy_from_raw(vslice.as_ptr(), dst.add(copied), count);
         }
 
         copied += count;
@@ -499,7 +503,8 @@ unsafe fn copy_regions_to_mut_ptr(
 
 impl io::Read for Reader {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        // SAFETY: We pass a valid pointer and size combination derived from `buf`.
+        // SAFETY: `buf` is valid for writes of `buf.len()` bytes and, as a host `&mut [u8]` slice,
+        // cannot overlap guest memory mappings in `self.mem`.
         let total = unsafe {
             copy_regions_to_mut_ptr(
                 &self.mem,
@@ -762,11 +767,7 @@ impl io::Write for Writer {
             }
 
             let count = cmp::min(rem.len(), b.size());
-            // SAFETY:
-            // Safe because we have already verified that `vs` points to valid memory.
-            unsafe {
-                copy_nonoverlapping(rem.as_ptr(), b.as_mut_ptr(), count);
-            }
+            b.copy_from(&rem[..count]);
             rem = &rem[count..];
             total += count;
         }
@@ -1154,6 +1155,79 @@ mod tests {
             Err(_) => panic!("read_obj should not fail here"),
             Ok(read_secret) => assert_eq!(read_secret, secret),
         }
+    }
+
+    #[test]
+    fn reader_writer_unaligned_and_split_sizes() {
+        use DescriptorType::*;
+
+        let memory = GuestMemory::new(&[(GuestAddress(0x0), 0x10000)]).unwrap();
+        let buf_base = GuestAddress(0x203); // Intentionally odd/unaligned start address.
+        let seg_sizes = [1u32, 2, 3, 5, 7, 9, 15, 31]; // Total = 73 bytes across unaligned chunks.
+        let gap = 5u32;
+
+        // Fill guest buffer area with sentinel bytes so we can verify gaps remain untouched.
+        memory.write_all_at_addr(&[0xEE; 256], buf_base).unwrap();
+
+        let expected_desc = virtq_desc {
+            addr: 0x0102_0304_0506_0708.into(),
+            len: 0x1122_3344.into(),
+            flags: 0x5566.into(),
+            next: 0x7788.into(),
+        };
+        let payload: Vec<u8> = (0..57).map(|i| (i * 41 + 3) as u8).collect();
+
+        let mut chain_writer = create_descriptor_chain(
+            &memory,
+            GuestAddress(0x0),
+            buf_base,
+            seg_sizes.iter().map(|&s| (Writable, s)).collect(),
+            gap,
+        )
+        .expect("create_descriptor_chain failed");
+        chain_writer.writer.write_obj(expected_desc).unwrap();
+        chain_writer.writer.write_all(&payload).unwrap();
+        assert_eq!(chain_writer.writer.available_bytes(), 0);
+
+        // Verify inter-segment gaps were not overwritten.
+        let mut cursor = buf_base;
+        for &seg in &seg_sizes {
+            let gap_addr = cursor.checked_add(seg as u64).unwrap();
+            let mut gap_bytes = [0u8; 5];
+            memory.read_exact_at_addr(&mut gap_bytes, gap_addr).unwrap();
+            assert_eq!(gap_bytes, [0xEE; 5]);
+            cursor = gap_addr.checked_add(gap as u64).unwrap();
+        }
+
+        let mut chain_reader = create_descriptor_chain(
+            &memory,
+            GuestAddress(0x0),
+            buf_base,
+            seg_sizes.iter().map(|&s| (Readable, s)).collect(),
+            gap,
+        )
+        .expect("create_descriptor_chain failed");
+        assert_eq!(
+            chain_reader
+                .reader
+                .peek_obj::<virtq_desc>()
+                .unwrap()
+                .as_bytes(),
+            expected_desc.as_bytes()
+        );
+        assert_eq!(
+            chain_reader
+                .reader
+                .read_obj::<virtq_desc>()
+                .unwrap()
+                .as_bytes(),
+            expected_desc.as_bytes()
+        );
+
+        let mut actual_payload = vec![0u8; payload.len()];
+        chain_reader.reader.read_exact(&mut actual_payload).unwrap();
+        assert_eq!(actual_payload, payload);
+        assert_eq!(chain_reader.reader.available_bytes(), 0);
     }
 
     #[test]

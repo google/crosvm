@@ -74,6 +74,7 @@ pub use tube::Tube;
 pub use types::fold_into_i32;
 pub use types::NegativeI32;
 pub use types::U31;
+pub use volatile_memory::volatile_copy_from_raw;
 pub use volatile_memory::VolatileMemory;
 pub use volatile_memory::VolatileMemoryError;
 pub use volatile_memory::VolatileMemoryResult;

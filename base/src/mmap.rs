@@ -6,10 +6,8 @@ use std::cmp::min;
 use std::fs::File;
 use std::io;
 use std::mem::size_of;
-use std::ptr::copy_nonoverlapping;
-use std::ptr::read_unaligned;
+use std::mem::MaybeUninit;
 use std::ptr::read_volatile;
-use std::ptr::write_unaligned;
 use std::ptr::write_volatile;
 use std::sync::atomic::fence;
 use std::sync::atomic::Ordering;
@@ -25,6 +23,8 @@ use zerocopy::IntoBytes;
 use crate::descriptor::AsRawDescriptor;
 use crate::descriptor::SafeDescriptor;
 use crate::platform::MemoryMapping as PlatformMmap;
+use crate::volatile_copy_from_raw;
+use crate::volatile_memory::volatile_copy_to_raw;
 use crate::SharedMemory;
 use crate::VolatileMemory;
 use crate::VolatileMemoryError;
@@ -200,16 +200,22 @@ unsafe fn flush_one(_addr: *const u8) -> Result<()> {
 }
 
 impl MemoryMapping {
+    /// Writes a slice to the memory region at the specified offset using volatile writes.
+    /// Returns the number of bytes written. The number of bytes written can be less than the
+    /// length of the slice if there isn't enough room in the memory region.
+    ///
+    /// This method is for writing to shared Normal memory (e.g. guest RAM or shared memory), not
+    /// Device MMIO.
     pub fn write_slice(&self, buf: &[u8], offset: usize) -> Result<usize> {
         match self.mapping.size().checked_sub(offset) {
             Some(size_past_offset) => {
                 let bytes_copied = min(size_past_offset, buf.len());
                 // SAFETY:
                 // The bytes_copied equation above ensures we don't copy bytes out of range of
-                // either buf or this slice. We also know that the buffers do not overlap because
-                // slices can never occupy the same memory as a volatile slice.
+                // either buf or this mapping. We also know that the buffers do not overlap because
+                // slices can never occupy the same memory as a volatile mapping.
                 unsafe {
-                    copy_nonoverlapping(buf.as_ptr(), self.as_ptr().add(offset), bytes_copied);
+                    volatile_copy_to_raw(buf.as_ptr(), self.as_ptr().add(offset), bytes_copied);
                 }
                 Ok(bytes_copied)
             }
@@ -217,16 +223,26 @@ impl MemoryMapping {
         }
     }
 
+    /// Reads to a slice from the memory region at the specified offset using volatile reads.
+    /// Returns the number of bytes read. The number of bytes read can be less than the length of
+    /// the slice if there isn't enough room in the memory region.
+    ///
+    /// This method is for reading from shared Normal memory (e.g. guest RAM or shared memory), not
+    /// Device MMIO.
     pub fn read_slice(&self, buf: &mut [u8], offset: usize) -> Result<usize> {
         match self.size().checked_sub(offset) {
             Some(size_past_offset) => {
                 let bytes_copied = min(size_past_offset, buf.len());
                 // SAFETY:
                 // The bytes_copied equation above ensures we don't copy bytes out of range of
-                // either buf or this slice. We also know that the buffers do not overlap because
-                // slices can never occupy the same memory as a volatile slice.
+                // either buf or this mapping. We also know that the buffers do not overlap because
+                // slices can never occupy the same memory as a volatile mapping.
                 unsafe {
-                    copy_nonoverlapping(self.as_ptr().add(offset), buf.as_mut_ptr(), bytes_copied);
+                    volatile_copy_from_raw(
+                        self.as_ptr().add(offset),
+                        buf.as_mut_ptr(),
+                        bytes_copied,
+                    );
                 }
                 Ok(bytes_copied)
             }
@@ -234,11 +250,11 @@ impl MemoryMapping {
         }
     }
 
-    /// Writes an object to the memory region at the specified offset.
+    /// Writes an object to the memory region at the specified offset using volatile writes.
     /// Returns Ok(()) if the object fits, or Err if it extends past the end.
     ///
-    /// This method is for writing to regular memory. If writing to a mapped
-    /// I/O region, use [`MemoryMapping::write_obj_volatile`].
+    /// This method supports unaligned offsets and is for writing to shared Normal memory (e.g.
+    /// guest RAM or shared memory), not Device MMIO.
     ///
     /// # Examples
     /// * Write a u64 at offset 16.
@@ -254,20 +270,26 @@ impl MemoryMapping {
     pub fn write_obj<T: IntoBytes + Immutable>(&self, val: T, offset: usize) -> Result<()> {
         self.mapping.range_end(offset, size_of::<T>())?;
         // SAFETY:
-        // This is safe because we checked the bounds above.
+        // `range_end` checked the bounds above, `T: IntoBytes + Immutable` guarantees all bytes of
+        // `val` are initialized with no interior mutability, and `val` is a local stack value that
+        // does not overlap the mapping.
         unsafe {
-            write_unaligned(self.as_ptr().add(offset) as *mut T, val);
+            volatile_copy_to_raw(
+                val.as_bytes().as_ptr(),
+                self.as_ptr().add(offset),
+                size_of::<T>(),
+            );
         }
         Ok(())
     }
 
-    /// Reads on object from the memory region at the given offset.
-    /// Reading from a volatile area isn't strictly safe as it could change
-    /// mid-read.  However, as long as the type T is plain old data and can
-    /// handle random initialization, everything will be OK.
+    /// Reads an object from the memory region at the given offset using volatile reads.
+    /// Reading from a volatile area isn't strictly atomic as it could change mid-read; however,
+    /// `T: FromBytes` accepts any initialized bit pattern, and volatile reads prevent
+    /// compiler-introduced double fetches after the copy.
     ///
-    /// This method is for reading from regular memory. If reading from a
-    /// mapped I/O region, use [`MemoryMapping::read_obj_volatile`].
+    /// This method supports unaligned offsets and is for reading from shared Normal memory (e.g.
+    /// guest RAM or shared memory), not Device MMIO.
     ///
     /// # Examples
     /// * Read a u64 written to offset 32.
@@ -282,23 +304,30 @@ impl MemoryMapping {
     /// ```
     pub fn read_obj<T: FromBytes>(&self, offset: usize) -> Result<T> {
         self.mapping.range_end(offset, size_of::<T>())?;
+        let mut val = MaybeUninit::<T>::uninit();
         // SAFETY:
-        // This is safe because by definition Copy types can have their bits set arbitrarily and
-        // still be valid.
+        // `range_end` checked the bounds above, `val` is a local stack buffer valid for writes of
+        // `size_of::<T>()` bytes that does not overlap the mapping, and `T: FromBytes` guarantees
+        // any initialized bit pattern is a valid `T`.
         unsafe {
-            Ok(read_unaligned(
-                self.as_ptr().add(offset) as *const u8 as *const T
-            ))
+            volatile_copy_from_raw(
+                self.as_ptr().add(offset),
+                val.as_mut_ptr() as *mut u8,
+                size_of::<T>(),
+            );
+            Ok(val.assume_init())
         }
     }
 
-    /// Writes an object to the memory region at the specified offset.
+    /// Writes an aligned object to the memory region at the specified offset using
+    /// `write_volatile` preceded by a `SeqCst` fence.
     /// Returns Ok(()) if the object fits, Err(InvalidAddress) if it extends
     /// past the end, or Err(InvalidAlignment) if unaligned.
     ///
-    /// The write operation will be volatile, i.e. it will not be reordered by
-    /// the compiler and is suitable for I/O, but must be aligned. When writing
-    /// to regular memory, prefer [`MemoryMapping::write_obj`].
+    /// Unlike [`MemoryMapping::write_obj`], which supports unaligned offsets and may split copies
+    /// into multiple chunks, this method enforces natural alignment and issues a `SeqCst` fence
+    /// beforehand. Prefer [`MemoryMapping::write_obj`] unless alignment enforcement or the fence is
+    /// needed.
     ///
     /// # Examples
     /// * Write a u32 at offset 16.
@@ -332,14 +361,13 @@ impl MemoryMapping {
         Ok(())
     }
 
-    /// Reads on object from the memory region at the given offset.
-    /// Reading from a volatile area isn't strictly safe as it could change
-    /// mid-read.  However, as long as the type T is plain old data and can
-    /// handle random initialization, everything will be OK.
+    /// Reads an aligned object from the memory region at the given offset using `read_volatile`.
+    /// Returns Ok(val) if the object fits, Err(InvalidAddress) if it extends
+    /// past the end, or Err(InvalidAlignment) if unaligned.
     ///
-    /// The read operation will be volatile, i.e. it will not be reordered by
-    /// the compiler and is suitable for I/O, but must be aligned. When reading
-    /// from regular memory, prefer [`MemoryMapping::read_obj`].
+    /// Unlike [`MemoryMapping::read_obj`], which supports unaligned offsets and may split copies
+    /// into multiple chunks, this method enforces natural alignment. Prefer
+    /// [`MemoryMapping::read_obj`] unless alignment enforcement is needed.
     ///
     /// # Examples
     /// * Read a u32 written to offset 16.
@@ -611,9 +639,26 @@ unsafe impl MappedRegion for ExternalMapping {
 
 #[cfg(test)]
 mod tests {
+    use zerocopy::KnownLayout;
+
     use super::*;
-    use crate::MemoryMappingBuilder;
-    use crate::SharedMemory;
+
+    #[derive(Copy, Clone, Debug, PartialEq, Eq, FromBytes, Immutable, IntoBytes, KnownLayout)]
+    #[repr(C)]
+    struct TestDesc {
+        addr: [u8; 8],
+        len: [u8; 4],
+        flags: [u8; 2],
+        next: [u8; 2],
+    }
+
+    fn create_test_mapping(size: usize) -> MemoryMapping {
+        let shm = SharedMemory::new("mmap_test", 4096).unwrap();
+        MemoryMappingBuilder::new(size)
+            .from_shared_memory(&shm)
+            .build()
+            .unwrap()
+    }
 
     #[test]
     fn write_read_obj_volatile_alignment() {
@@ -632,6 +677,122 @@ mod tests {
         assert!(matches!(
             mem_map.read_obj_volatile::<u32>(17),
             Err(Error::InvalidAlignment)
+        ));
+    }
+
+    #[test]
+    fn read_write_obj_aligned_and_unaligned() {
+        let map = create_test_mapping(256);
+
+        for offset in 0..8 {
+            map.write_slice(&[0xCC; 64], 0).unwrap();
+
+            map.write_obj(0xABu8, offset).unwrap();
+            assert_eq!(map.read_obj::<u8>(offset).unwrap(), 0xABu8);
+
+            map.write_obj(0x1234u16, offset).unwrap();
+            assert_eq!(map.read_obj::<u16>(offset).unwrap(), 0x1234u16);
+
+            map.write_obj(0x1234_5678u32, offset).unwrap();
+            assert_eq!(map.read_obj::<u32>(offset).unwrap(), 0x1234_5678u32);
+
+            map.write_obj(0x0102_0304_0506_0708u64, offset).unwrap();
+            assert_eq!(
+                map.read_obj::<u64>(offset).unwrap(),
+                0x0102_0304_0506_0708u64
+            );
+
+            map.write_slice(&[0xCC; 64], 0).unwrap();
+            let desc = TestDesc {
+                addr: [0x10, 0x20, 0x30, 0x40, 0x50, 0x60, 0x70, 0x80],
+                len: [0x01, 0x02, 0x03, 0x04],
+                flags: [0xAA, 0xBB],
+                next: [0xCC, 0xDD],
+            };
+            map.write_obj(desc, offset).unwrap();
+            assert_eq!(map.read_obj::<TestDesc>(offset).unwrap(), desc);
+
+            let mut raw = [0u8; 64];
+            map.read_slice(&mut raw, 0).unwrap();
+            assert!(raw[..offset].iter().all(|&b| b == 0xCC));
+            assert!(raw[offset + size_of::<TestDesc>()..]
+                .iter()
+                .all(|&b| b == 0xCC));
+        }
+    }
+
+    #[test]
+    fn read_write_obj_bounds() {
+        let map = create_test_mapping(32);
+
+        // Exact fit at the end of the mapping succeeds.
+        map.write_obj(0xDEAD_BEEFu32, 28).unwrap();
+        assert_eq!(map.read_obj::<u32>(28).unwrap(), 0xDEAD_BEEFu32);
+
+        // Extending 1 byte past the end fails with InvalidAddress.
+        assert!(matches!(
+            map.write_obj(0xDEAD_BEEFu32, 29),
+            Err(Error::InvalidAddress)
+        ));
+        assert!(matches!(
+            map.read_obj::<u32>(29),
+            Err(Error::InvalidAddress)
+        ));
+
+        // Arithmetic overflow on offset + size fails with InvalidAddress.
+        assert!(matches!(
+            map.write_obj(1u32, usize::MAX),
+            Err(Error::InvalidAddress)
+        ));
+        assert!(matches!(
+            map.read_obj::<u32>(usize::MAX),
+            Err(Error::InvalidAddress)
+        ));
+
+        // Zero-sized type succeeds up to offset == size and fails past size.
+        map.write_obj((), 32).unwrap();
+        map.read_obj::<()>(32).unwrap();
+        assert!(matches!(map.write_obj((), 33), Err(Error::InvalidAddress)));
+        assert!(matches!(map.read_obj::<()>(33), Err(Error::InvalidAddress)));
+    }
+
+    #[test]
+    fn read_write_slice_alignments_and_bounds() {
+        let map = create_test_mapping(128);
+        let pattern: Vec<u8> = (0..80).map(|i| (i * 29 + 7) as u8).collect();
+
+        for offset in 0..8 {
+            for len in 0..=73 {
+                map.write_slice(&[0xEE; 128], 0).unwrap();
+                assert_eq!(map.write_slice(&pattern[..len], offset).unwrap(), len);
+
+                let mut out = vec![0x11u8; len];
+                assert_eq!(map.read_slice(&mut out, offset).unwrap(), len);
+                assert_eq!(&out[..], &pattern[..len]);
+
+                let mut full = [0u8; 128];
+                map.read_slice(&mut full, 0).unwrap();
+                assert!(full[..offset].iter().all(|&b| b == 0xEE));
+                assert!(full[offset + len..].iter().all(|&b| b == 0xEE));
+            }
+        }
+
+        // Clamping at the end of the mapping.
+        assert_eq!(map.write_slice(&[1, 2, 3, 4, 5], 125).unwrap(), 3);
+        let mut tail = [0u8; 5];
+        assert_eq!(map.read_slice(&mut tail, 125).unwrap(), 3);
+        assert_eq!(tail, [1, 2, 3, 0, 0]);
+
+        // Offset == size copies 0 bytes; offset > size returns InvalidAddress.
+        assert_eq!(map.write_slice(&[1, 2], 128).unwrap(), 0);
+        assert_eq!(map.read_slice(&mut tail, 128).unwrap(), 0);
+        assert!(matches!(
+            map.write_slice(&[1], 129),
+            Err(Error::InvalidAddress)
+        ));
+        assert!(matches!(
+            map.read_slice(&mut tail, 129),
+            Err(Error::InvalidAddress)
         ));
     }
 }

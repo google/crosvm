@@ -662,7 +662,9 @@ impl GuestMemory {
         }
     }
 
-    /// Reads an object from guest memory at the given guest address.
+    /// Reads an object from guest memory at the given guest address using volatile reads.
+    ///
+    /// Supports unaligned addresses in guest memory.
     ///
     /// # Examples
     /// * Read a u64 from two areas of guest memory backed by separate mappings.
@@ -686,14 +688,11 @@ impl GuestMemory {
             .map_err(|e| Error::MemoryAccess(guest_addr, e))
     }
 
-    /// Reads an object from guest memory at the given guest address.
-    /// Reading from a volatile area isn't strictly safe as it could change
-    /// mid-read.  However, as long as the type T is plain old data and can
-    /// handle random initialization, everything will be OK.
+    /// Reads an aligned object from guest memory at the given guest address using `read_volatile`.
     ///
-    /// The read operation will be volatile, i.e. it will not be reordered by
-    /// the compiler and is suitable for I/O, but must be aligned. When reading
-    /// from regular memory, prefer [`GuestMemory::read_obj_from_addr`].
+    /// Unlike [`GuestMemory::read_obj_from_addr`], which supports unaligned addresses and may split
+    /// copies into multiple chunks, this method enforces natural alignment. Prefer
+    /// [`GuestMemory::read_obj_from_addr`] unless alignment enforcement is needed.
     ///
     /// # Examples
     /// * Read a u64 from two areas of guest memory backed by separate mappings.
@@ -717,8 +716,10 @@ impl GuestMemory {
             .map_err(|e| Error::MemoryAccess(guest_addr, e))
     }
 
-    /// Writes an object to the memory region at the specified guest address.
+    /// Writes an object to the memory region at the specified guest address using volatile writes.
     /// Returns Ok(()) if the object fits, or Err if it extends past the end.
+    ///
+    /// Supports unaligned addresses in guest memory.
     ///
     /// # Examples
     /// * Write a u64 at guest address 0x1100.
@@ -743,12 +744,15 @@ impl GuestMemory {
             .map_err(|e| Error::MemoryAccess(guest_addr, e))
     }
 
-    /// Writes an object to the memory region at the specified guest address.
-    /// Returns Ok(()) if the object fits, or Err if it extends past the end.
+    /// Writes an aligned object to guest memory at the specified guest address using
+    /// `write_volatile` preceded by a `SeqCst` fence.
+    /// Returns Ok(()) if the object fits, or Err if it extends past the end or is unaligned.
     ///
-    /// The write operation will be volatile, i.e. it will not be reordered by
-    /// the compiler and is suitable for I/O, but must be aligned. When writing
-    /// to regular memory, prefer [`GuestMemory::write_obj_at_addr`].
+    /// Unlike [`GuestMemory::write_obj_at_addr`], which supports unaligned addresses and may split
+    /// copies into multiple chunks, this method enforces natural alignment and issues a `SeqCst`
+    /// fence beforehand. Prefer [`GuestMemory::write_obj_at_addr`] unless alignment enforcement or
+    /// the fence is needed.
+    ///
     /// # Examples
     /// * Write a u64 at guest address 0x1100.
     ///
@@ -1217,6 +1221,49 @@ mod tests {
         let num2: u64 = gm.read_obj_from_addr(GuestAddress(0x10000 + 32)).unwrap();
         assert_eq!(val1, num1);
         assert_eq!(val2, num2);
+    }
+
+    #[test]
+    fn test_unaligned_and_region_boundary_access() {
+        let gm = GuestMemory::new(&[(GuestAddress(0x0), 0x10000)]).unwrap();
+
+        for offset in 0..8u64 {
+            let addr = GuestAddress(0x200 + offset);
+            let val: u64 = 0x0102_0304_0506_0708 ^ (offset * 0x1111_1111_1111_1111);
+            gm.write_obj_at_addr(val, addr).unwrap();
+            assert_eq!(gm.read_obj_from_addr::<u64>(addr).unwrap(), val);
+
+            let slice_addr = GuestAddress(0x400 + offset);
+            let src: Vec<u8> = (0..19u8).map(|i| i * 13 + offset as u8).collect();
+            assert_eq!(gm.write_at_addr(&src, slice_addr).unwrap(), src.len());
+            let mut dst = vec![0u8; src.len()];
+            assert_eq!(gm.read_at_addr(&mut dst, slice_addr).unwrap(), src.len());
+            assert_eq!(dst, src);
+        }
+
+        // Exact end of region succeeds; crossing past region end fails for read/write_obj and
+        // clamps for read/write_at_addr.
+        let end_u32 = GuestAddress(0x10000 - 4);
+        gm.write_obj_at_addr(0xDEAD_BEEFu32, end_u32).unwrap();
+        assert_eq!(
+            gm.read_obj_from_addr::<u32>(end_u32).unwrap(),
+            0xDEAD_BEEFu32
+        );
+
+        let crossing = GuestAddress(0x10000 - 3);
+        assert!(matches!(
+            gm.write_obj_at_addr(0x1122_3344u32, crossing),
+            Err(Error::MemoryAccess(_, MmapError::InvalidAddress))
+        ));
+        assert!(matches!(
+            gm.read_obj_from_addr::<u32>(crossing),
+            Err(Error::MemoryAccess(_, MmapError::InvalidAddress))
+        ));
+
+        assert_eq!(gm.write_at_addr(&[1, 2, 3, 4, 5], crossing).unwrap(), 3);
+        let mut tail = [0u8; 5];
+        assert_eq!(gm.read_at_addr(&mut tail, crossing).unwrap(), 3);
+        assert_eq!(tail, [1, 2, 3, 0, 0]);
     }
 
     #[test]

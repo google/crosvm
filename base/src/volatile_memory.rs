@@ -21,10 +21,12 @@
 //! not reordered or elided the access.
 
 use std::cmp::min;
-use std::mem::size_of;
+use std::mem::size_of_val;
 use std::ptr::copy;
+use std::ptr::read_unaligned;
 use std::ptr::read_volatile;
 use std::ptr::write_bytes;
+use std::ptr::write_unaligned;
 use std::ptr::write_volatile;
 use std::result;
 use std::slice;
@@ -35,6 +37,106 @@ use zerocopy::FromBytes;
 use zerocopy::IntoBytes;
 
 use crate::IoBufMut;
+
+// Alignment-1 wrapper for unaligned volatile reads/writes (std has no *_volatile_unaligned).
+#[repr(C, packed)]
+struct Packed<T>(T);
+
+/// Copies `count` bytes from shared/volatile memory (`src`) into private host memory (`dst`).
+///
+/// Uses volatile reads on `src` (preventing compiler elision, duplication, or double-fetches when
+/// shared memory is concurrently mutated) and unaligned non-volatile writes on `dst` (allowing
+/// scalar replacement and register promotion on the host side).
+///
+/// Intended for shared Normal memory (e.g., guest RAM or shared memory mappings), not Device MMIO
+/// registers that require aligned single-instruction accesses.
+///
+/// # Safety
+///
+/// * `src` must be valid for volatile reads of `count` bytes of Normal memory.
+/// * `dst` must be valid for writes of `count` bytes of Normal memory.
+/// * The memory regions `[src, src + count)` and `[dst, dst + count)` must not overlap.
+#[inline]
+#[deny(unsafe_op_in_unsafe_fn)]
+pub unsafe fn volatile_copy_from_raw(mut src: *const u8, mut dst: *mut u8, mut count: usize) {
+    // SAFETY: Caller guarantees `src` is valid for volatile reads of `count` bytes, `dst` is
+    // valid for writes of `count` bytes, and the regions do not overlap. `Packed<T>` has
+    // alignment 1, and `write_unaligned` / `ptr::write` on `u8` require alignment 1 and allow
+    // uninitialized destination memory.
+    unsafe {
+        while count >= 8 {
+            let v = read_volatile(src as *const Packed<u64>).0;
+            write_unaligned(dst as *mut u64, v);
+            src = src.add(8);
+            dst = dst.add(8);
+            count -= 8;
+        }
+        if count >= 4 {
+            let v = read_volatile(src as *const Packed<u32>).0;
+            write_unaligned(dst as *mut u32, v);
+            src = src.add(4);
+            dst = dst.add(4);
+            count -= 4;
+        }
+        if count >= 2 {
+            let v = read_volatile(src as *const Packed<u16>).0;
+            write_unaligned(dst as *mut u16, v);
+            src = src.add(2);
+            dst = dst.add(2);
+            count -= 2;
+        }
+        if count >= 1 {
+            dst.write(read_volatile(src));
+        }
+    }
+}
+
+/// Copies `count` bytes from private host memory (`src`) into shared/volatile memory (`dst`).
+///
+/// Uses unaligned non-volatile reads on `src` and volatile writes on `dst` (preventing compiler
+/// elision or duplicate stores to shared memory).
+///
+/// Intended for shared Normal memory (e.g., guest RAM or shared memory mappings), not Device MMIO
+/// registers that require aligned single-instruction accesses.
+///
+/// # Safety
+///
+/// * `src` must be valid for reads of `count` initialized bytes of Normal memory.
+/// * `dst` must be valid for volatile writes of `count` bytes of Normal memory.
+/// * The memory regions `[src, src + count)` and `[dst, dst + count)` must not overlap.
+#[inline]
+#[deny(unsafe_op_in_unsafe_fn)]
+pub(crate) unsafe fn volatile_copy_to_raw(mut src: *const u8, mut dst: *mut u8, mut count: usize) {
+    // SAFETY: Caller guarantees `src` is valid for reads of `count` initialized bytes, `dst` is
+    // valid for volatile writes of `count` bytes, and the regions do not overlap.
+    // `read_unaligned` / `ptr::read` on `u8` and `Packed<T>` require alignment 1.
+    unsafe {
+        while count >= 8 {
+            let v = read_unaligned(src as *const u64);
+            write_volatile(dst as *mut Packed<u64>, Packed(v));
+            src = src.add(8);
+            dst = dst.add(8);
+            count -= 8;
+        }
+        if count >= 4 {
+            let v = read_unaligned(src as *const u32);
+            write_volatile(dst as *mut Packed<u32>, Packed(v));
+            src = src.add(4);
+            dst = dst.add(4);
+            count -= 4;
+        }
+        if count >= 2 {
+            let v = read_unaligned(src as *const u16);
+            write_volatile(dst as *mut Packed<u16>, Packed(v));
+            src = src.add(2);
+            dst = dst.add(2);
+            count -= 2;
+        }
+        if count >= 1 {
+            write_volatile(dst, src.read());
+        }
+    }
+}
 
 #[sorted]
 #[derive(Error, Eq, PartialEq, Debug)]
@@ -209,7 +311,8 @@ impl<'a> VolatileSlice<'a> {
     /// Copies `self.size()` or `buf.len()` times the size of `T` bytes, whichever is smaller, to
     /// `buf`.
     ///
-    /// The copy happens from smallest to largest address in `T` sized chunks using volatile reads.
+    /// The copy happens from smallest to largest address using volatile reads. Intended for shared
+    /// Normal memory (e.g., guest RAM), not Device MMIO registers.
     ///
     /// # Examples
     ///
@@ -232,13 +335,12 @@ impl<'a> VolatileSlice<'a> {
     where
         T: FromBytes + IntoBytes + Copy,
     {
-        let mut addr = self.as_mut_ptr() as *const u8;
-        for v in buf.iter_mut().take(self.size() / size_of::<T>()) {
-            // SAFETY: Safe because buf is valid, aligned to type `T` and is initialized.
-            unsafe {
-                *v = read_volatile(addr as *const T);
-                addr = addr.add(size_of::<T>());
-            }
+        let n = min(size_of_val(buf), self.size());
+        // SAFETY: `self.as_ptr()` is valid for volatile reads of at least `n` bytes, `buf` is
+        // valid for writes of `n` bytes and does not overlap `self`, and `T: FromBytes` allows any
+        // initialized bit pattern.
+        unsafe {
+            volatile_copy_from_raw(self.as_ptr(), buf.as_mut_ptr() as *mut u8, n);
         }
     }
 
@@ -271,7 +373,8 @@ impl<'a> VolatileSlice<'a> {
     /// Copies `self.size()` or `buf.len()` times the size of `T` bytes, whichever is smaller, to
     /// this slice's memory.
     ///
-    /// The copy happens from smallest to largest address in `T` sized chunks using volatile writes.
+    /// The copy happens from smallest to largest address using volatile writes. Intended for
+    /// shared Normal memory (e.g., guest RAM), not Device MMIO registers.
     ///
     /// # Examples
     ///
@@ -297,13 +400,12 @@ impl<'a> VolatileSlice<'a> {
     where
         T: IntoBytes + Copy,
     {
-        let mut addr = self.as_mut_ptr();
-        for v in buf.iter().take(self.size() / size_of::<T>()) {
-            // SAFETY: Safe because buf is valid, aligned to type `T` and is mutable.
-            unsafe {
-                write_volatile(addr as *mut T, *v);
-                addr = addr.add(size_of::<T>());
-            }
+        let n = min(size_of_val(buf), self.size());
+        // SAFETY: `buf` is valid for reads of `n` initialized bytes (`T: IntoBytes + Copy`
+        // guarantees all bytes are initialized with no interior mutability) and does not overlap
+        // `self`, and `self.as_mut_ptr()` is valid for volatile writes of at least `n` bytes.
+        unsafe {
+            volatile_copy_to_raw(buf.as_ptr() as *const u8, self.as_mut_ptr(), n);
         }
     }
 
@@ -671,6 +773,162 @@ mod tests {
         let empty_slice = a.get_slice(3, 0).unwrap();
         assert!(empty_slice.is_all_zero());
     }
+
+    #[test]
+    fn volatile_copy_raw_sizes_and_alignments() {
+        use std::mem::MaybeUninit;
+
+        let pattern: Vec<u8> = (0..128).map(|i| (i * 37 + 13) as u8).collect();
+
+        for count in 0..=73 {
+            for src_off in 0..8 {
+                for dst_off in 0..8 {
+                    // Test volatile_copy_from_raw into uninitialized memory with canary guards.
+                    let mut src_buf = [0xEEu8; 96];
+                    src_buf[src_off..src_off + count].copy_from_slice(&pattern[..count]);
+
+                    let mut dst_buf = [MaybeUninit::new(0xA5u8); 96];
+                    // Also exercise genuinely uninitialized target bytes inside [dst_off..dst_off +
+                    // count].
+                    for slot in &mut dst_buf[dst_off..dst_off + count] {
+                        *slot = MaybeUninit::uninit();
+                    }
+
+                    // SAFETY: `src_buf` has `count` initialized bytes at `src_off`, `dst_buf` has
+                    // space for `count` bytes at `dst_off`, and the two stack arrays do not
+                    // overlap.
+                    unsafe {
+                        volatile_copy_from_raw(
+                            src_buf.as_ptr().add(src_off),
+                            dst_buf.as_mut_ptr().add(dst_off) as *mut u8,
+                            count,
+                        );
+                    }
+
+                    // SAFETY: Canaries were initialized to 0xA5 and `[dst_off..dst_off + count]`
+                    // was initialized by `volatile_copy_from_raw`.
+                    let dst_init: [u8; 96] = unsafe { std::mem::transmute(dst_buf) };
+                    assert!(dst_init[..dst_off].iter().all(|&b| b == 0xA5));
+                    assert_eq!(&dst_init[dst_off..dst_off + count], &pattern[..count]);
+                    assert!(dst_init[dst_off + count..].iter().all(|&b| b == 0xA5));
+
+                    // Test volatile_copy_to_raw with canary guards.
+                    let mut out_buf = [0x5Au8; 96];
+                    // SAFETY: `src_buf` has `count` initialized bytes at `src_off`, `out_buf` is
+                    // valid for `count` writes at `dst_off`, and the two stack arrays do not
+                    // overlap.
+                    unsafe {
+                        volatile_copy_to_raw(
+                            src_buf.as_ptr().add(src_off),
+                            out_buf.as_mut_ptr().add(dst_off),
+                            count,
+                        );
+                    }
+                    assert!(out_buf[..dst_off].iter().all(|&b| b == 0x5A));
+                    assert_eq!(&out_buf[dst_off..dst_off + count], &pattern[..count]);
+                    assert!(out_buf[dst_off + count..].iter().all(|&b| b == 0x5A));
+                }
+            }
+        }
+    }
+
+    #[derive(
+        Copy,
+        Clone,
+        Debug,
+        PartialEq,
+        Eq,
+        FromBytes,
+        IntoBytes,
+        zerocopy::Immutable,
+        zerocopy::KnownLayout,
+    )]
+    #[repr(C)]
+    struct ByteArrayDesc {
+        addr: [u8; 8],
+        len: [u8; 4],
+        flags: [u8; 2],
+        next: [u8; 2],
+    }
+
+    #[test]
+    fn copy_to_from_unaligned_and_zst() {
+        let mut mem = [0u8; 64];
+
+        for offset in 0..8 {
+            mem.fill(0xCC);
+            let src = [0x11223344u32, 0x55667788u32, 0x99AABBCCu32, 0xDDEEFF00u32];
+            let mut dst = [0u32; 4];
+            {
+                let slice = VolatileSlice::new(&mut mem[offset..offset + 16]);
+                slice.copy_from(&src);
+                slice.copy_to(&mut dst);
+            }
+            assert_eq!(dst, src);
+            assert!(mem[..offset].iter().all(|&b| b == 0xCC));
+            assert!(mem[offset + 16..].iter().all(|&b| b == 0xCC));
+
+            // Struct with byte-array fields (like virtio descriptors using Le64/Le32/Le16).
+            mem.fill(0xCC);
+            let descs = [ByteArrayDesc {
+                addr: [1, 2, 3, 4, 5, 6, 7, 8],
+                len: [9, 10, 11, 12],
+                flags: [13, 14],
+                next: [15, 16],
+            }];
+            let mut out_descs = [ByteArrayDesc {
+                addr: [0; 8],
+                len: [0; 4],
+                flags: [0; 2],
+                next: [0; 2],
+            }];
+            {
+                let slice = VolatileSlice::new(&mut mem[offset..offset + 16]);
+                slice.copy_from(&descs);
+                slice.copy_to(&mut out_descs);
+            }
+            assert_eq!(out_descs, descs);
+            assert!(mem[..offset].iter().all(|&b| b == 0xCC));
+            assert!(mem[offset + 16..].iter().all(|&b| b == 0xCC));
+        }
+
+        // Slice smaller than buffer: 7-byte slice with [u32; 2] (8 bytes) copies 7 bytes.
+        mem.fill(0xAA);
+        let src_u32 = [0x01020304u32, 0x05060708u32];
+        let init_dst = [0xDEADBEEFu32; 2];
+        let mut odd_dst = init_dst;
+        {
+            let odd_slice = VolatileSlice::new(&mut mem[1..8]);
+            odd_slice.copy_from(&src_u32);
+            odd_slice.copy_to(&mut odd_dst);
+        }
+        assert_eq!(mem[0], 0xAA);
+        assert_eq!(&mem[1..8], &src_u32.as_bytes()[..7]);
+        assert_eq!(&mem[8..12], &[0xAA; 4]);
+        assert_eq!(&odd_dst.as_bytes()[..7], &src_u32.as_bytes()[..7]);
+        assert_eq!(odd_dst.as_bytes()[7], init_dst.as_bytes()[7]);
+
+        // Slice larger than buffer: 16-byte slice with [u32; 2] (8 bytes) leaves trailing bytes
+        // untouched.
+        mem.fill(0xBB);
+        let mut small_dst = [0u32; 2];
+        {
+            let large_slice = VolatileSlice::new(&mut mem[3..19]);
+            large_slice.copy_from(&[0x12345678u32, 0x9ABCDEF0u32]);
+            large_slice.copy_to(&mut small_dst);
+        }
+        assert_eq!(small_dst, [0x12345678u32, 0x9ABCDEF0u32]);
+        assert!(mem[..3].iter().all(|&b| b == 0xBB));
+        assert!(mem[11..].iter().all(|&b| b == 0xBB));
+
+        // Empty slices and zero-sized types must be no-ops without division by zero.
+        let slice = VolatileSlice::new(&mut mem[3..8]);
+        slice.copy_from::<u32>(&[]);
+        slice.copy_to::<u32>(&mut []);
+        slice.copy_from(&[(), (), ()]);
+        let mut zst_dst = [(), ()];
+        slice.copy_to(&mut zst_dst);
+    }
 }
 
 #[cfg(kani)]
@@ -679,6 +937,94 @@ mod kani_proofs {
 
     #[repr(align(16))]
     struct AlignedBuf([u8; 36]);
+
+    /// Proves that `volatile_copy_from_raw` and `volatile_copy_to_raw` never read or write out of
+    /// bounds, never violate alignment, preserve surrounding bytes, and match byte-exact copies
+    /// across all alignments (`0..8`) and sizes (`0..=23`, covering multi-u64 loops, every
+    /// `4`/`2`/`1` tail combination, and exact end-of-allocation / one-past-the-end pointers).
+    #[kani::proof]
+    #[kani::unwind(34)]
+    fn proof_volatile_copy_raw_bounds_and_equivalence() {
+        let src_buf: [u8; 30] = kani::any();
+        let init_dst: [u8; 30] = kani::any();
+        let src_slack: usize = kani::any();
+        let dst_slack: usize = kani::any();
+        let count: usize = kani::any();
+        kani::assume(src_slack < 8);
+        kani::assume(dst_slack < 8);
+        kani::assume(count <= 23);
+        let src_off = src_buf.len() - count - src_slack;
+        let dst_off = init_dst.len() - count - dst_slack;
+
+        let mut dst_from = init_dst;
+        // SAFETY: `count + src_slack <= 30` and `count + dst_slack <= 30`, so `src_off + count <=
+        // 30` and `dst_off + count <= 30` (reaching the exact allocation end `30` when `slack ==
+        // 0` for every `count`), and `src_buf` and `dst_from` are distinct stack allocations.
+        unsafe {
+            volatile_copy_from_raw(
+                src_buf.as_ptr().add(src_off),
+                dst_from.as_mut_ptr().add(dst_off),
+                count,
+            );
+        }
+        let mut expected = init_dst;
+        expected[dst_off..dst_off + count].copy_from_slice(&src_buf[src_off..src_off + count]);
+        assert_eq!(dst_from, expected);
+
+        let mut dst_to = init_dst;
+        // SAFETY: Same bounds and non-overlapping guarantees as above.
+        unsafe {
+            volatile_copy_to_raw(
+                src_buf.as_ptr().add(src_off),
+                dst_to.as_mut_ptr().add(dst_off),
+                count,
+            );
+        }
+        assert_eq!(dst_to, expected);
+    }
+
+    /// Proves memory safety and correctness of `VolatileSlice::copy_to` and `copy_from` on
+    /// unaligned slices, exact allocation-end boundaries, and zero-sized types.
+    #[kani::proof]
+    #[kani::unwind(26)]
+    fn proof_volatile_slice_copy_to_from_unaligned() {
+        let mut mem: [u8; 23] = kani::any();
+        let orig_mem = mem;
+        let slack: usize = kani::any();
+        let len: usize = kani::any();
+        kani::assume(slack < 8);
+        kani::assume(len <= 16);
+        let offset = mem.len() - len - slack;
+
+        let src: [u32; 3] = kani::any();
+        let mut dst: [u32; 3] = kani::any();
+        let orig_dst = dst;
+
+        {
+            let slice = VolatileSlice::new(&mut mem[offset..offset + len]);
+            slice.copy_from(&src);
+            slice.copy_to(&mut dst);
+
+            slice.copy_from(&[(), ()]);
+            let mut zst = [(), ()];
+            slice.copy_to(&mut zst);
+        }
+
+        let copied_bytes = min(size_of_val(&src), len);
+        assert_eq!(
+            &dst.as_bytes()[..copied_bytes],
+            &src.as_bytes()[..copied_bytes]
+        );
+        assert_eq!(
+            &dst.as_bytes()[copied_bytes..],
+            &orig_dst.as_bytes()[copied_bytes..]
+        );
+        assert_eq!(&mem[..offset], &orig_mem[..offset]);
+        assert_eq!(
+            &mem[offset + copied_bytes..],
+            &orig_mem[offset + copied_bytes..]
+        );
+    }
 
     /// Proves that `VolatileSlice::is_all_zero` never accesses memory outside `[offset, offset +
     /// len)` and is functionally equivalent to checking whether every byte in the slice is
