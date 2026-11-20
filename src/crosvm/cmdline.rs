@@ -1233,6 +1233,9 @@ pub struct RunCommand {
     ///        values for GpuDisplayParameters in the section below.
     ///     context-types=LIST - The list of supported context
     ///       types, separated by ':' (default: no contexts enabled)
+    ///     remote-context-types=LIST - The list of supported
+    ///       context types to route to the render server,
+    ///       separated by ':' (default: no remote contexts enabled)
     ///     width=INT - The width of the virtual display connected
     ///        to the virtio-gpu.
     ///        Deprecated - use `displays` instead.

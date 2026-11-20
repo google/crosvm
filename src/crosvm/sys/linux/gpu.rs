@@ -366,7 +366,22 @@ pub fn start_gpu_render_server(
         .to_str()
         .ok_or_else(|| anyhow!("invalid render server path"))?;
     let fd_str = server_socket.as_raw_descriptor().to_string();
-    let args = [cmd_str, "--socket-fd", &fd_str];
+    let mut args = vec![cmd_str, "--socket-fd", &fd_str];
+
+    let remote_context_types_str = cfg.gpu_parameters.as_ref().and_then(|p| {
+        let names = rutabaga_gfx::calculate_capset_names(p.remote_capset_mask);
+        (!names.is_empty()).then(|| names.join(":"))
+    });
+    if let Some(remote_context_types) = remote_context_types_str.as_deref() {
+        args.extend(["--context-types", remote_context_types]);
+        if let Some(features) = cfg
+            .gpu_parameters
+            .as_ref()
+            .and_then(|p| p.renderer_features.as_deref())
+        {
+            args.extend(["--renderer-features", features]);
+        }
+    }
 
     let env = Some(get_gpu_render_server_environment(
         cache_info.as_ref(),

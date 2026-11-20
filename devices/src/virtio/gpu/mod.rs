@@ -971,6 +971,7 @@ fn build_rutabaga(
     };
 
     RutabagaBuilder::new(gpu_parameters.capset_mask, fence_handler)
+        .set_remote_capset_mask(gpu_parameters.remote_capset_mask)
         .set_default_component(rutabaga_component)
         .set_display_width(display_width)
         .set_display_height(display_height)
@@ -1483,6 +1484,7 @@ pub struct Gpu {
     /// context.
     gpu_display_wait_descriptor_ctrl_rd: Option<RecvTube>,
     capset_mask: u64,
+    remote_capset_mask: u64,
     #[cfg(any(target_os = "android", target_os = "linux"))]
     gpu_cgroup_path: Option<PathBuf>,
     snapshot_scratch_directory: Option<PathBuf>,
@@ -1559,6 +1561,7 @@ impl Gpu {
             #[cfg(windows)]
             gpu_display_wait_descriptor_ctrl_rd: Some(gpu_display_wait_descriptor_ctrl_rd),
             capset_mask: gpu_parameters.capset_mask,
+            remote_capset_mask: gpu_parameters.remote_capset_mask,
             #[cfg(any(target_os = "android", target_os = "linux"))]
             gpu_cgroup_path: gpu_cgroup_path.cloned(),
             snapshot_scratch_directory: gpu_parameters.snapshot_scratch_path.clone(),
@@ -1755,14 +1758,15 @@ impl Gpu {
             events_read |= VIRTIO_GPU_EVENT_DISPLAY;
         }
 
-        let num_capsets = match self.capset_mask {
+        let capset_mask = self.capset_mask | self.remote_capset_mask;
+        let num_capsets = match capset_mask {
             0 => match self.rutabaga_component {
                 RutabagaComponentType::Rutabaga2D => 0,
                 RutabagaComponentType::VirglRenderer => 3,
                 RutabagaComponentType::Gfxstream => 1,
                 _ => unimplemented!(),
             },
-            _ => self.capset_mask.count_ones(),
+            _ => capset_mask.count_ones(),
         };
 
         virtio_gpu_config {
@@ -1836,7 +1840,8 @@ impl VirtioDevice for Gpu {
 
         // If a non-2D component is specified, enable 3D features.  It is possible to run display
         // contexts without 3D backend (i.e, gfxstream / virglrender), so check for that too.
-        if self.rutabaga_component != RutabagaComponentType::Rutabaga2D || self.capset_mask != 0 {
+        let capset_mask = self.capset_mask | self.remote_capset_mask;
+        if self.rutabaga_component != RutabagaComponentType::Rutabaga2D || capset_mask != 0 {
             virtio_gpu_features |= 1 << VIRTIO_GPU_F_VIRGL
                 | 1 << VIRTIO_GPU_F_RESOURCE_UUID
                 | 1 << VIRTIO_GPU_F_CONTEXT_INIT;

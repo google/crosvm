@@ -34,6 +34,13 @@ pub(crate) fn fixup_gpu_options(
         }
     }
 
+    if gpu_params.capset_mask & gpu_params.remote_capset_mask != 0 {
+        return Err(
+            "same context type cannot be specified in both 'context-types' and 'remote-context-types'"
+                .to_string(),
+        );
+    }
+
     Ok(FixedGpuParameters(gpu_params))
 }
 
@@ -328,13 +335,26 @@ mod tests {
     #[test]
     fn parse_gpu_options_context_types() {
         use rutabaga_gfx::RUTABAGA_CAPSET_CROSS_DOMAIN;
+        use rutabaga_gfx::RUTABAGA_CAPSET_GFXSTREAM_VULKAN;
         use rutabaga_gfx::RUTABAGA_CAPSET_VIRGL;
 
-        let gpu_params = parse_gpu_options("context-types=virgl:cross-domain").unwrap();
+        let gpu_params = parse_gpu_options(
+            "context-types=virgl:cross-domain,remote-context-types=gfxstream-vulkan",
+        )
+        .unwrap();
         assert_eq!(
             gpu_params.capset_mask,
             (1 << RUTABAGA_CAPSET_VIRGL) | (1 << RUTABAGA_CAPSET_CROSS_DOMAIN)
         );
+        assert_eq!(
+            gpu_params.remote_capset_mask,
+            1 << RUTABAGA_CAPSET_GFXSTREAM_VULKAN
+        );
+
+        assert!(parse_gpu_options(
+            "context-types=virgl:cross-domain,remote-context-types=cross-domain",
+        )
+        .is_err());
     }
 
     #[test]

@@ -80,6 +80,8 @@ pub struct GpuParameters {
     pub pci_bar_size: u64,
     #[serde(rename = "context-types", with = "serde_capset_mask")]
     pub capset_mask: u64,
+    #[serde(rename = "remote-context-types", with = "serde_capset_mask")]
+    pub remote_capset_mask: u64,
     // enforce that blob resources MUST be exportable as file descriptors
     pub external_blob: bool,
     pub system_blob: bool,
@@ -118,6 +120,7 @@ impl Default for GpuParameters {
             pci_bar_size: (1 << 33),
             udmabuf: false,
             capset_mask: 0,
+            remote_capset_mask: 0,
             external_blob: false,
             system_blob: false,
             fixed_blob_mapping: false,
