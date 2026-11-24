@@ -423,6 +423,10 @@ pub fn create_gpu_minijail(
             "/usr/share/drirc.d",
             "/usr/share/glvnd",
             "/usr/share/libdrm",
+            // Vulkan loader driver manifest search paths:
+            "/etc/vulkan/icd.d",
+            "/usr/local/etc/vulkan/icd.d",
+            "/usr/local/share/vulkan/icd.d",
             "/usr/share/vulkan",
         ],
     )?;
