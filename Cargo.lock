@@ -2204,14 +2204,21 @@ dependencies = [
 ]
 
 [[package]]
-name = "magma-gpu"
-version = "0.1.80"
+name = "mach2"
+version = "0.7.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "002536499cb45b3509c179f42f8c48729364931668f5a2c1bef8c407addaa629"
+checksum = "b0d28e293f2b8c9d2b2d1c0193bd3c1cbdc0d2cf396888dc01162f7cf9d6c3f3"
+
+[[package]]
+name = "magma-gpu"
+version = "0.1.90"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "263279861a72034f0459faadecd82c532f8c9a3f4ec2bc83f90af27566e9f119"
 dependencies = [
  "cfg-if",
  "libc",
  "log",
+ "mach2",
  "remain",
  "rustix 1.0.7",
  "thiserror 2.0.19",
@@ -3009,9 +3016,9 @@ dependencies = [
 
 [[package]]
 name = "rutabaga_gfx"
-version = "0.1.80"
+version = "0.1.90"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2817d168222af3c49269f583dd8e67429912953ae608f715fd97683ed50320a5"
+checksum = "70cb7d48fd9a6b612304826130dfa1d777f4c31a956d42f1a4045d24c7dd172f"
 dependencies = [
  "cfg-if",
  "libc",
