@@ -66,6 +66,7 @@ use fuse::filesystem::RemoveMappingOne;
 use fuse::filesystem::SetattrValid;
 use fuse::filesystem::ZeroCopyReader;
 use fuse::filesystem::ZeroCopyWriter;
+use fuse::filesystem::O_TMPFILE_BIT;
 use fuse::filesystem::ROOT_ID;
 use fuse::sys::WRITE_KILL_PRIV;
 use fuse::Mapper;
@@ -101,6 +102,7 @@ use crate::config::Config;
 use crate::config::PermissionData;
 use crate::expiring_map::ExpiringMap;
 use crate::multikey::MultikeyBTreeMap;
+use crate::policy::Policy;
 use crate::read_dir::ReadDir;
 
 // RESOLVE_* constants are missing in libc crate for some targets (e.g. Android).
@@ -238,6 +240,58 @@ struct fsverity_digest {
 
 ioctl_iow_nr!(FS_IOC_ENABLE_VERITY, 'f' as u32, 133, fsverity_enable_arg);
 ioctl_iowr_nr!(FS_IOC_MEASURE_VERITY, 'f' as u32, 134, fsverity_digest);
+
+/// The ioctls that `PassthroughFs` supports.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum IoctlCmd {
+    GetEncryptionPolicyEx,
+    FsGetXattr,
+    FsSetXattr,
+    GetFlags,
+    SetFlags,
+    EnableVerity,
+    MeasureVerity,
+    #[cfg(feature = "arc_quota")]
+    SetPermission,
+    #[cfg(feature = "arc_quota")]
+    SetPathXattr,
+}
+
+impl IoctlCmd {
+    /// Returns the ioctl that `cmd` stands for, or `None` if `PassthroughFs` does not support it.
+    fn from_raw(cmd: u32) -> Option<Self> {
+        match cmd as IoctlNr {
+            FS_IOC_GET_ENCRYPTION_POLICY_EX => Some(Self::GetEncryptionPolicyEx),
+            FS_IOC_FSGETXATTR => Some(Self::FsGetXattr),
+            FS_IOC_FSSETXATTR => Some(Self::FsSetXattr),
+            FS_IOC32_GETFLAGS | FS_IOC64_GETFLAGS => Some(Self::GetFlags),
+            FS_IOC32_SETFLAGS | FS_IOC64_SETFLAGS => Some(Self::SetFlags),
+            FS_IOC_ENABLE_VERITY => Some(Self::EnableVerity),
+            FS_IOC_MEASURE_VERITY => Some(Self::MeasureVerity),
+            #[cfg(feature = "arc_quota")]
+            FS_IOC_SETPERMISSION => Some(Self::SetPermission),
+            #[cfg(feature = "arc_quota")]
+            FS_IOC_SETPATHXATTR => Some(Self::SetPathXattr),
+            _ => None,
+        }
+    }
+
+    /// Returns whether the ioctl changes the file system or the state of `PassthroughFs`.
+    ///
+    /// The match has no wildcard arm on purpose: a new ioctl does not compile until it is
+    /// classified here.
+    fn is_mutating(self) -> bool {
+        match self {
+            Self::GetEncryptionPolicyEx
+            | Self::FsGetXattr
+            | Self::GetFlags
+            | Self::MeasureVerity => false,
+            Self::FsSetXattr | Self::SetFlags | Self::EnableVerity => true,
+            #[cfg(feature = "arc_quota")]
+            Self::SetPermission | Self::SetPathXattr => true,
+        }
+    }
+}
 
 pub type Inode = u64;
 type Handle = u64;
@@ -853,6 +907,7 @@ pub struct PassthroughFs {
     xattr_paths: RwLock<Vec<XattrData>>,
 
     cfg: Config,
+    policy: Policy,
 
     // Set the root directory when pivot root isn't enabled for jailed process.
     //
@@ -877,6 +932,7 @@ impl std::fmt::Debug for PassthroughFs {
             .field("zero_message_open", &self.zero_message_open)
             .field("zero_message_opendir", &self.zero_message_opendir)
             .field("cfg", &self.cfg)
+            .field("policy", &self.policy)
             .finish()
     }
 }
@@ -917,6 +973,8 @@ impl PassthroughFs {
             None
         };
 
+        let policy = Policy::from_config(&cfg);
+
         #[allow(unused_mut)]
         let mut passthroughfs = PassthroughFs {
             process_lock: Mutex::new(()),
@@ -943,6 +1001,7 @@ impl PassthroughFs {
             #[cfg(feature = "arc_quota")]
             xattr_paths: RwLock::new(Vec::new()),
             cfg,
+            policy,
             root_dir: "/".to_string(),
             allowlist: None,
         };
@@ -1076,6 +1135,13 @@ impl PassthroughFs {
     }
 
     fn open_fd(&self, fd: RawDescriptor, flags: i32) -> io::Result<File> {
+        // This only reopens a file that already exists. With `O_CREAT` or `O_TMPFILE`, `openat64`
+        // would read a `mode` argument that is not passed below, and `O_TMPFILE` on a directory
+        // would create a new file in it.
+        if flags & (libc::O_CREAT | O_TMPFILE_BIT) != 0 {
+            return Err(io::Error::from_raw_os_error(libc::EINVAL));
+        }
+
         let pathname = CString::new(format!("self/fd/{fd}"))
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
 
@@ -1120,11 +1186,15 @@ impl PassthroughFs {
         flags
     }
 
-    fn open_inode(&self, inode: &InodeData, mut flags: i32) -> io::Result<File> {
+    /// Opens `inode` with `flags`. The returned `OpenedFile` records the flags that were used,
+    /// which can differ from `flags` when writeback caching is enabled.
+    fn open_inode(&self, inode: &InodeData, flags: i32) -> io::Result<OpenedFile> {
+        self.policy.check_open_flags(flags)?;
         // handle writeback caching cases
-        flags = self.update_open_flags(flags);
+        let flags = self.update_open_flags(flags);
 
-        self.open_fd(inode.as_raw_descriptor(), flags)
+        let file = self.open_fd(inode.as_raw_descriptor(), flags)?;
+        Ok(OpenedFile::new(file, flags))
     }
 
     // Increases the inode refcount and returns the inode.
@@ -1339,19 +1409,17 @@ impl PassthroughFs {
     fn do_open(&self, inode: Inode, flags: u32) -> io::Result<(Option<Handle>, OpenOptions)> {
         let inode_data = self.find_inode(inode)?;
 
-        let open_flags = self.update_open_flags(flags as i32);
-        let file = self.open_fd(inode_data.as_raw_descriptor(), open_flags)?;
+        let file = self.open_inode(&inode_data, flags as i32)?;
+        let opts = self.get_cache_open_options(file.open_flags as u32);
 
         let handle = self.next_handle.fetch_add(1, Ordering::Relaxed);
         let data = HandleData {
             inode,
-            file: Mutex::new(OpenedFile::new(file, open_flags)),
+            file: Mutex::new(file),
             unsafe_leak_fd: AtomicBool::new(false),
         };
 
         self.handles.lock().insert(handle, Arc::new(data));
-
-        let opts = self.get_cache_open_options(open_flags as u32);
 
         Ok((Some(handle), opts))
     }
@@ -2314,6 +2382,10 @@ impl FileSystem for PassthroughFs {
     type Handle = Handle;
     type DirIter = ReadDir<Box<[u8]>>;
 
+    fn is_read_only(&self) -> bool {
+        self.policy.is_read_only()
+    }
+
     fn init(&self, capable: FsOptions) -> io::Result<FsOptions> {
         let root = CString::new(self.root_dir.clone())
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
@@ -2462,13 +2534,13 @@ impl FileSystem for PassthroughFs {
         &self,
         _ctx: Context,
         inode: Inode,
-        flags: u32,
+        _flags: u32,
     ) -> io::Result<(Option<Handle>, OpenOptions)> {
-        let _trace = fs_trace!(self.tag, "opendir", inode, flags);
+        let _trace = fs_trace!(self.tag, "opendir", inode, _flags);
         if self.zero_message_opendir.load(Ordering::Relaxed) {
             Err(io::Error::from_raw_os_error(libc::ENOSYS))
         } else {
-            self.do_open(inode, flags | (libc::O_DIRECTORY as u32))
+            self.do_open(inode, (libc::O_RDONLY | libc::O_DIRECTORY) as u32)
         }
     }
 
@@ -3565,44 +3637,50 @@ impl FileSystem for PassthroughFs {
     ) -> io::Result<IoctlReply> {
         let _trace = fs_trace!(self.tag, "ioctl", inode, handle, cmd, in_size, out_size);
 
-        match cmd as IoctlNr {
-            FS_IOC_GET_ENCRYPTION_POLICY_EX => self.get_encryption_policy_ex(inode, handle, r),
-            FS_IOC_FSGETXATTR => {
+        let cmd =
+            IoctlCmd::from_raw(cmd).ok_or_else(|| io::Error::from_raw_os_error(libc::ENOTTY))?;
+        if cmd.is_mutating() {
+            self.policy.check_write()?;
+        }
+
+        match cmd {
+            IoctlCmd::GetEncryptionPolicyEx => self.get_encryption_policy_ex(inode, handle, r),
+            IoctlCmd::FsGetXattr => {
                 if out_size < size_of::<fsxattr>() as u32 {
                     Err(io::Error::from_raw_os_error(libc::ENOMEM))
                 } else {
                     self.get_fsxattr(inode, handle)
                 }
             }
-            FS_IOC_FSSETXATTR => {
+            IoctlCmd::FsSetXattr => {
                 if in_size < size_of::<fsxattr>() as u32 {
                     Err(io::Error::from_raw_os_error(libc::EINVAL))
                 } else {
                     self.set_fsxattr(ctx, inode, handle, r)
                 }
             }
-            FS_IOC32_GETFLAGS | FS_IOC64_GETFLAGS => {
+            IoctlCmd::GetFlags => {
                 if out_size < size_of::<c_int>() as u32 {
                     Err(io::Error::from_raw_os_error(libc::ENOMEM))
                 } else {
                     self.get_flags(inode, handle)
                 }
             }
-            FS_IOC32_SETFLAGS | FS_IOC64_SETFLAGS => {
+            IoctlCmd::SetFlags => {
                 if in_size < size_of::<c_int>() as u32 {
                     Err(io::Error::from_raw_os_error(libc::ENOMEM))
                 } else {
                     self.set_flags(ctx, inode, handle, r)
                 }
             }
-            FS_IOC_ENABLE_VERITY => {
+            IoctlCmd::EnableVerity => {
                 if in_size < size_of::<fsverity_enable_arg>() as u32 {
                     Err(io::Error::from_raw_os_error(libc::ENOMEM))
                 } else {
                     self.enable_verity(inode, handle, r)
                 }
             }
-            FS_IOC_MEASURE_VERITY => {
+            IoctlCmd::MeasureVerity => {
                 if in_size < size_of::<fsverity_digest>() as u32
                     || out_size < size_of::<fsverity_digest>() as u32
                 {
@@ -3614,7 +3692,7 @@ impl FileSystem for PassthroughFs {
             // The following is ARCVM-specific ioctl
             // Refer go/remove-mount-passthrough-fuse for more design details
             #[cfg(feature = "arc_quota")]
-            FS_IOC_SETPERMISSION => {
+            IoctlCmd::SetPermission => {
                 if in_size != size_of::<FsPermissionDataBuffer>() as u32 {
                     Err(io::Error::from_raw_os_error(libc::EINVAL))
                 } else {
@@ -3622,14 +3700,13 @@ impl FileSystem for PassthroughFs {
                 }
             }
             #[cfg(feature = "arc_quota")]
-            FS_IOC_SETPATHXATTR => {
+            IoctlCmd::SetPathXattr => {
                 if in_size != size_of::<FsPathXattrDataBuffer>() as u32 {
                     Err(io::Error::from_raw_os_error(libc::EINVAL))
                 } else {
                     Ok(self.set_xattr_by_path(r))
                 }
             }
-            _ => Err(io::Error::from_raw_os_error(libc::ENOTTY)),
         }
     }
 
@@ -3758,7 +3835,7 @@ impl FileSystem for PassthroughFs {
             mapper.map(mem_offset, size, file.file(), file_offset, prot)
         } else {
             let file = self.open_inode(&data, mmap_flags | libc::O_NONBLOCK)?;
-            mapper.map(mem_offset, size, &file, file_offset, prot)
+            mapper.map(mem_offset, size, file.file(), file_offset, prot)
         }
     }
 
@@ -3817,6 +3894,10 @@ impl FileSystem for PassthroughFs {
             if e.kind() == std::io::ErrorKind::NotFound && (flags as i32 & libc::O_CREAT) != 0 {
                 // If the file did not exist & O_CREAT is set,
                 // create file & set FILE_CREATED bits in open options
+                //
+                // `fuse::Server` lets `O_CREAT` through on a read-only file system because
+                // opening a file that exists is allowed, so creating one is rejected here.
+                self.policy.check_write()?;
                 let (entry, handler, mut opts) =
                     self.create(ctx, parent, name, mode, flags, umask, security_ctx)?;
                 opts |= OpenOptions::FILE_CREATED;
@@ -3841,18 +3922,25 @@ impl FileSystem for PassthroughFs {
         }
 
         if (flags as i32 & (libc::O_CREAT | libc::O_EXCL)) == (libc::O_CREAT | libc::O_EXCL) {
+            self.forget(ctx, entry.inode, 1);
             return Err(eexist());
         }
 
         let (handler, opts) = if self.zero_message_open.load(Ordering::Relaxed) {
             (None, OpenOptions::KEEP_CACHE)
         } else {
-            let (handler, opts) = self.do_open(entry.inode, flags)?;
-            (handler, opts)
+            let open_flags = flags & !((libc::O_CREAT | libc::O_EXCL | libc::O_NOCTTY) as u32);
+            self.do_open(entry.inode, open_flags).inspect_err(|_e| {
+                // Don't leak the entry.
+                self.forget(ctx, entry.inode, 1);
+            })?
         };
         Ok((entry, handler, opts))
     }
 }
+
+#[cfg(test)]
+mod policy_tests;
 
 #[cfg(test)]
 mod tests {
@@ -3869,7 +3957,7 @@ mod tests {
     #[cfg(feature = "arc_quota")]
     use crate::arc_ioctl::FS_IOCTL_XATTR_VALUE_MAX_LEN;
 
-    const UNITTEST_LOCK_NAME: &str = "passthroughfs_unittest_lock";
+    pub(super) const UNITTEST_LOCK_NAME: &str = "passthroughfs_unittest_lock";
 
     #[test]
     fn test_passthrough_fs_allowlist() {
@@ -4017,7 +4105,7 @@ mod tests {
 
     // Create an instance of `Context` with valid uid, gid, and pid.
     // The correct ids are necessary for test cases where new files are created.
-    fn get_context() -> Context {
+    pub(super) fn get_context() -> Context {
         // SAFETY: both calls take no parameters and only return an integer value. The kernel also
         // guarantees that they can never fail.
         let uid = unsafe { libc::syscall(SYS_GETEUID) as libc::uid_t };

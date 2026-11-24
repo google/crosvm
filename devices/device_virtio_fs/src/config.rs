@@ -354,6 +354,13 @@ pub struct Config {
     ///
     /// Not compatible with sandboxing.
     pub unmap_guest_memory_on_fork: bool,
+
+    /// Expose the shared directory as read-only, rejecting all mutating FUSE operations with
+    /// `EROFS`.
+    ///
+    /// The default value for this option is `false`.
+    #[serde(default, alias = "ro")]
+    pub read_only: bool,
 }
 
 impl Default for Config {
@@ -376,12 +383,35 @@ impl Default for Config {
             ugid_map: Vec::new(),
             #[cfg(any(target_os = "android", target_os = "linux"))]
             unmap_guest_memory_on_fork: false,
+            read_only: false,
         }
     }
 }
 
+#[cfg(test)]
+mod policy_config_tests {
+    use serde_keyvalue::from_key_values;
+
+    use super::*;
+
+    #[test]
+    fn test_read_only_config_parsing() {
+        let cfg: Config = from_key_values("").unwrap();
+        assert!(!cfg.read_only);
+
+        let cfg: Config = from_key_values("read_only=true").unwrap();
+        assert!(cfg.read_only);
+
+        let cfg: Config = from_key_values("ro=true").unwrap();
+        assert!(cfg.read_only);
+
+        let cfg: Config = from_key_values("ro").unwrap();
+        assert!(cfg.read_only);
+    }
+}
+
 #[cfg(all(test, feature = "fs_runtime_ugid_map"))]
-mod tests {
+mod ugid_map_tests {
 
     use super::*;
     #[test]

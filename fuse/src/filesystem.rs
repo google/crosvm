@@ -382,6 +382,21 @@ pub trait DirectoryIterator {
     fn next(&mut self) -> Option<DirEntry>;
 }
 
+/// The bit that distinguishes `libc::O_TMPFILE` from `libc::O_DIRECTORY`.
+///
+/// `libc::O_TMPFILE` is `__O_TMPFILE | O_DIRECTORY`, so testing open flags against it directly
+/// also matches every plain directory open.
+pub const O_TMPFILE_BIT: i32 = libc::O_TMPFILE & !libc::O_DIRECTORY;
+
+/// Returns whether an open with `flags` leaves the file system unmodified.
+///
+/// This is the case only when the access mode is `O_RDONLY` and none of `O_CREAT`, `O_TRUNC` and
+/// `O_TMPFILE` are set.
+pub fn is_read_only_open(flags: i32) -> bool {
+    flags & libc::O_ACCMODE == libc::O_RDONLY
+        && flags & (libc::O_CREAT | libc::O_TRUNC | O_TMPFILE_BIT) == 0
+}
+
 /// The main trait that connects a file system with a transport.
 #[allow(unused_variables)]
 pub trait FileSystem {
@@ -420,6 +435,20 @@ pub trait FileSystem {
     /// This corresponds to max_write in the initialization.
     fn max_buffer_size(&self) -> u32 {
         MAX_BUFFER_SIZE
+    }
+
+    /// Returns whether the file system is exposed read-only.
+    ///
+    /// When this returns `true`, `Server` replies with `EROFS` to requests that modify the file
+    /// system instead of forwarding them, and it does not offer `FsOptions::WRITEBACK_CACHE`,
+    /// `FsOptions::ZERO_MESSAGE_OPEN` or `FsOptions::ZERO_MESSAGE_OPENDIR` to `init`.
+    ///
+    /// `Server` cannot decide this for `atomic_open`, whose `O_CREAT` only modifies the file
+    /// system when the file does not exist yet, or for `ioctl`, whose effect depends on the
+    /// command. Those requests are still forwarded and the implementation must reject the
+    /// modifying ones itself.
+    fn is_read_only(&self) -> bool {
+        false
     }
 
     /// Initialize the file system.

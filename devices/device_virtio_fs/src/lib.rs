@@ -12,6 +12,7 @@ pub mod config;
 mod expiring_map;
 mod multikey;
 pub mod passthrough;
+mod policy;
 mod read_dir;
 pub mod vhost_user;
 mod worker;

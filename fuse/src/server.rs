@@ -19,6 +19,7 @@ use zerocopy::FromBytes;
 use zerocopy::Immutable;
 use zerocopy::IntoBytes;
 
+use crate::filesystem::is_read_only_open;
 use crate::filesystem::Context;
 use crate::filesystem::DirEntry;
 use crate::filesystem::DirectoryIterator;
@@ -143,6 +144,81 @@ impl<M: Mapper> Mapper for &M {
     }
 }
 
+/// How a request relates to a read-only file system.
+#[derive(Debug, PartialEq, Eq)]
+enum OpcodeAccess {
+    /// Never modifies the file system.
+    ReadOnly,
+    /// Always modifies the file system.
+    Write,
+    /// Whether it modifies the file system depends on the arguments of the request.
+    Conditional,
+}
+
+/// Classifies `op` for `FileSystem::is_read_only`.
+///
+/// The match has no wildcard arm on purpose: a new `Opcode` does not compile until it is
+/// classified here.
+fn classify_opcode(op: Opcode) -> OpcodeAccess {
+    match op {
+        Opcode::Setattr
+        | Opcode::Symlink
+        | Opcode::Mknod
+        | Opcode::Mkdir
+        | Opcode::Unlink
+        | Opcode::Rmdir
+        | Opcode::Rename
+        | Opcode::Rename2
+        | Opcode::Link
+        | Opcode::Write
+        | Opcode::Setxattr
+        | Opcode::Removexattr
+        | Opcode::Create
+        | Opcode::Fallocate
+        | Opcode::CopyFileRange
+        | Opcode::ChromeOsTmpfile => OpcodeAccess::Write,
+
+        // `Init`, `Open`, `Opendir`, `Access` and `SetUpMapping` are checked by their handlers
+        // in `Server`. `OpenAtomic` and `Ioctl` are checked by the `FileSystem`; see
+        // `FileSystem::is_read_only`. Locks do not modify the file system and are left to the
+        // `FileSystem` as well.
+        Opcode::Init
+        | Opcode::Open
+        | Opcode::Opendir
+        | Opcode::Access
+        | Opcode::SetUpMapping
+        | Opcode::OpenAtomic
+        | Opcode::Ioctl
+        | Opcode::Setlk
+        | Opcode::Setlkw => OpcodeAccess::Conditional,
+
+        Opcode::Lookup
+        | Opcode::Forget
+        | Opcode::BatchForget
+        | Opcode::Getattr
+        | Opcode::Readlink
+        | Opcode::Read
+        | Opcode::Statfs
+        | Opcode::Release
+        | Opcode::Fsync
+        | Opcode::Getxattr
+        | Opcode::Listxattr
+        | Opcode::Flush
+        | Opcode::Readdir
+        | Opcode::Readdirplus
+        | Opcode::Releasedir
+        | Opcode::Fsyncdir
+        | Opcode::Getlk
+        | Opcode::Interrupt
+        | Opcode::Bmap
+        | Opcode::Destroy
+        | Opcode::Poll
+        | Opcode::NotifyReply
+        | Opcode::Lseek
+        | Opcode::RemoveMapping => OpcodeAccess::ReadOnly,
+    }
+}
+
 pub struct Server<F: FileSystem + Sync> {
     fs: F,
     max_write: u32,
@@ -177,61 +253,70 @@ impl<F: FileSystem + Sync> Server<F> {
                 w,
             );
         }
-        match Opcode::n(in_header.opcode) {
-            Some(Opcode::Lookup) => self.lookup(in_header, r, w),
-            Some(Opcode::Forget) => self.forget(in_header, r), // No reply.
-            Some(Opcode::Getattr) => self.getattr(in_header, r, w),
-            Some(Opcode::Setattr) => self.setattr(in_header, r, w),
-            Some(Opcode::Readlink) => self.readlink(in_header, w),
-            Some(Opcode::Symlink) => self.symlink(in_header, r, w),
-            Some(Opcode::Mknod) => self.mknod(in_header, r, w),
-            Some(Opcode::Mkdir) => self.mkdir(in_header, r, w),
-            Some(Opcode::Unlink) => self.unlink(in_header, r, w),
-            Some(Opcode::Rmdir) => self.rmdir(in_header, r, w),
-            Some(Opcode::Rename) => self.rename(in_header, r, w),
-            Some(Opcode::Link) => self.link(in_header, r, w),
-            Some(Opcode::Open) => self.open(in_header, r, w),
-            Some(Opcode::Read) => self.read(in_header, r, w),
-            Some(Opcode::Write) => self.write(in_header, r, w),
-            Some(Opcode::Statfs) => self.statfs(in_header, w),
-            Some(Opcode::Release) => self.release(in_header, r, w),
-            Some(Opcode::Fsync) => self.fsync(in_header, r, w),
-            Some(Opcode::Setxattr) => self.setxattr(in_header, r, w),
-            Some(Opcode::Getxattr) => self.getxattr(in_header, r, w),
-            Some(Opcode::Listxattr) => self.listxattr(in_header, r, w),
-            Some(Opcode::Removexattr) => self.removexattr(in_header, r, w),
-            Some(Opcode::Flush) => self.flush(in_header, r, w),
-            Some(Opcode::Init) => self.init(in_header, r, w),
-            Some(Opcode::Opendir) => self.opendir(in_header, r, w),
-            Some(Opcode::Readdir) => self.readdir(in_header, r, w),
-            Some(Opcode::Releasedir) => self.releasedir(in_header, r, w),
-            Some(Opcode::Fsyncdir) => self.fsyncdir(in_header, r, w),
-            Some(Opcode::Getlk) => self.getlk(in_header, r, w),
-            Some(Opcode::Setlk) => self.setlk(in_header, r, w),
-            Some(Opcode::Setlkw) => self.setlkw(in_header, r, w),
-            Some(Opcode::Access) => self.access(in_header, r, w),
-            Some(Opcode::Create) => self.create(in_header, r, w),
-            Some(Opcode::Interrupt) => self.interrupt(in_header),
-            Some(Opcode::Bmap) => self.bmap(in_header, r, w),
-            Some(Opcode::Destroy) => self.destroy(),
-            Some(Opcode::Ioctl) => self.ioctl(in_header, r, w),
-            Some(Opcode::Poll) => self.poll(in_header, r, w),
-            Some(Opcode::NotifyReply) => self.notify_reply(in_header, r, w),
-            Some(Opcode::BatchForget) => self.batch_forget(in_header, r, w),
-            Some(Opcode::Fallocate) => self.fallocate(in_header, r, w),
-            Some(Opcode::Readdirplus) => self.readdirplus(in_header, r, w),
-            Some(Opcode::Rename2) => self.rename2(in_header, r, w),
-            Some(Opcode::Lseek) => self.lseek(in_header, r, w),
-            Some(Opcode::CopyFileRange) => self.copy_file_range(in_header, r, w),
-            Some(Opcode::ChromeOsTmpfile) => self.chromeos_tmpfile(in_header, r, w),
-            Some(Opcode::SetUpMapping) => self.set_up_mapping(in_header, r, w, mapper),
-            Some(Opcode::RemoveMapping) => self.remove_mapping(in_header, r, w, mapper),
-            Some(Opcode::OpenAtomic) => self.open_atomic(in_header, r, w),
-            None => reply_error(
+        let Some(opcode) = Opcode::n(in_header.opcode) else {
+            return reply_error(
                 io::Error::from_raw_os_error(libc::ENOSYS),
                 in_header.unique,
                 w,
-            ),
+            );
+        };
+        if self.fs.is_read_only() && classify_opcode(opcode) == OpcodeAccess::Write {
+            return reply_error(
+                io::Error::from_raw_os_error(libc::EROFS),
+                in_header.unique,
+                w,
+            );
+        }
+        match opcode {
+            Opcode::Lookup => self.lookup(in_header, r, w),
+            Opcode::Forget => self.forget(in_header, r), // No reply.
+            Opcode::Getattr => self.getattr(in_header, r, w),
+            Opcode::Setattr => self.setattr(in_header, r, w),
+            Opcode::Readlink => self.readlink(in_header, w),
+            Opcode::Symlink => self.symlink(in_header, r, w),
+            Opcode::Mknod => self.mknod(in_header, r, w),
+            Opcode::Mkdir => self.mkdir(in_header, r, w),
+            Opcode::Unlink => self.unlink(in_header, r, w),
+            Opcode::Rmdir => self.rmdir(in_header, r, w),
+            Opcode::Rename => self.rename(in_header, r, w),
+            Opcode::Link => self.link(in_header, r, w),
+            Opcode::Open => self.open(in_header, r, w),
+            Opcode::Read => self.read(in_header, r, w),
+            Opcode::Write => self.write(in_header, r, w),
+            Opcode::Statfs => self.statfs(in_header, w),
+            Opcode::Release => self.release(in_header, r, w),
+            Opcode::Fsync => self.fsync(in_header, r, w),
+            Opcode::Setxattr => self.setxattr(in_header, r, w),
+            Opcode::Getxattr => self.getxattr(in_header, r, w),
+            Opcode::Listxattr => self.listxattr(in_header, r, w),
+            Opcode::Removexattr => self.removexattr(in_header, r, w),
+            Opcode::Flush => self.flush(in_header, r, w),
+            Opcode::Init => self.init(in_header, r, w),
+            Opcode::Opendir => self.opendir(in_header, r, w),
+            Opcode::Readdir => self.readdir(in_header, r, w),
+            Opcode::Releasedir => self.releasedir(in_header, r, w),
+            Opcode::Fsyncdir => self.fsyncdir(in_header, r, w),
+            Opcode::Getlk => self.getlk(in_header, r, w),
+            Opcode::Setlk => self.setlk(in_header, r, w),
+            Opcode::Setlkw => self.setlkw(in_header, r, w),
+            Opcode::Access => self.access(in_header, r, w),
+            Opcode::Create => self.create(in_header, r, w),
+            Opcode::Interrupt => self.interrupt(in_header),
+            Opcode::Bmap => self.bmap(in_header, r, w),
+            Opcode::Destroy => self.destroy(),
+            Opcode::Ioctl => self.ioctl(in_header, r, w),
+            Opcode::Poll => self.poll(in_header, r, w),
+            Opcode::NotifyReply => self.notify_reply(in_header, r, w),
+            Opcode::BatchForget => self.batch_forget(in_header, r, w),
+            Opcode::Fallocate => self.fallocate(in_header, r, w),
+            Opcode::Readdirplus => self.readdirplus(in_header, r, w),
+            Opcode::Rename2 => self.rename2(in_header, r, w),
+            Opcode::Lseek => self.lseek(in_header, r, w),
+            Opcode::CopyFileRange => self.copy_file_range(in_header, r, w),
+            Opcode::ChromeOsTmpfile => self.chromeos_tmpfile(in_header, r, w),
+            Opcode::SetUpMapping => self.set_up_mapping(in_header, r, w, mapper),
+            Opcode::RemoveMapping => self.remove_mapping(in_header, r, w, mapper),
+            Opcode::OpenAtomic => self.open_atomic(in_header, r, w),
         }
     }
 
@@ -615,6 +700,14 @@ impl<F: FileSystem + Sync> Server<F> {
 
     fn open<R: Reader, W: Writer>(&self, in_header: InHeader, mut r: R, w: W) -> Result<usize> {
         let OpenIn { flags, .. } = r.read_struct()?;
+
+        if self.fs.is_read_only() && !is_read_only_open(flags as i32) {
+            return reply_error(
+                io::Error::from_raw_os_error(libc::EROFS),
+                in_header.unique,
+                w,
+            );
+        }
 
         match self
             .fs
@@ -1023,7 +1116,17 @@ impl<F: FileSystem + Sync> Server<F> {
             | FsOptions::MAP_ALIGNMENT
             | FsOptions::INIT_EXT;
 
-        let capable = FsOptions::from_bits_truncate(u64::from(flags) | u64::from(flags2) << 32);
+        let mut capable = FsOptions::from_bits_truncate(u64::from(flags) | u64::from(flags2) << 32);
+
+        if self.fs.is_read_only() {
+            // There is nothing to write back, and every open has to reach `open` / `opendir` so
+            // that its flags are checked and it gets a handle.
+            capable.remove(
+                FsOptions::WRITEBACK_CACHE
+                    | FsOptions::ZERO_MESSAGE_OPEN
+                    | FsOptions::ZERO_MESSAGE_OPENDIR,
+            );
+        }
 
         match self.fs.init(capable) {
             Ok(want) => {
@@ -1068,6 +1171,14 @@ impl<F: FileSystem + Sync> Server<F> {
 
     fn opendir<R: Reader, W: Writer>(&self, in_header: InHeader, mut r: R, w: W) -> Result<usize> {
         let OpenIn { flags, .. } = r.read_struct()?;
+
+        if self.fs.is_read_only() && !is_read_only_open(flags as i32) {
+            return reply_error(
+                io::Error::from_raw_os_error(libc::EROFS),
+                in_header.unique,
+                w,
+            );
+        }
 
         match self
             .fs
@@ -1337,6 +1448,14 @@ impl<F: FileSystem + Sync> Server<F> {
 
     fn access<R: Reader, W: Writer>(&self, in_header: InHeader, mut r: R, w: W) -> Result<usize> {
         let AccessIn { mask, .. } = r.read_struct()?;
+
+        if self.fs.is_read_only() && mask & libc::W_OK as u32 != 0 {
+            return reply_error(
+                io::Error::from_raw_os_error(libc::EROFS),
+                in_header.unique,
+                w,
+            );
+        }
 
         match self
             .fs
@@ -1612,6 +1731,14 @@ impl<F: FileSystem + Sync> Server<F> {
             moffset,
         } = r.read_struct()?;
         let flags = SetUpMappingFlags::from_bits_truncate(flags);
+
+        if self.fs.is_read_only() && flags.contains(SetUpMappingFlags::WRITE) {
+            return reply_error(
+                io::Error::from_raw_os_error(libc::EROFS),
+                in_header.unique,
+                w,
+            );
+        }
 
         let mut prot = 0;
         if flags.contains(SetUpMappingFlags::READ) {
@@ -2071,6 +2198,9 @@ fn parse_selinux_xattr(buf: &[u8]) -> Result<Option<&CStr>> {
 
 #[cfg(test)]
 mod tests {
+    use std::fs::File;
+    use std::sync::Mutex;
+
     use super::*;
 
     fn create_secctx(ctxs: &[(&[u8], &[u8])], size_truncation: u32) -> Vec<u8> {
@@ -2197,6 +2327,364 @@ mod tests {
         let v_unaligned = create_secctx(&[(SELINUX_XATTR_CSTR, sec_value.to_bytes_with_nul())], 1);
         let res = parse_selinux_xattr(&v_unaligned);
         assert!(matches!(res, Err(Error::InvalidHeaderLength)));
+    }
+
+    struct TestReader(io::Cursor<Vec<u8>>);
+
+    impl io::Read for TestReader {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            self.0.read(buf)
+        }
+    }
+
+    impl Reader for TestReader {}
+
+    impl ZeroCopyReader for TestReader {
+        fn read_to(&mut self, _f: &mut File, _count: usize, _off: u64) -> io::Result<usize> {
+            Err(io::Error::from_raw_os_error(libc::ENOSYS))
+        }
+    }
+
+    #[derive(Default)]
+    struct TestWriter(Vec<u8>);
+
+    impl io::Write for TestWriter {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            self.0.extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl Writer for TestWriter {
+        type ClosureWriter = Self;
+
+        fn write_at<F>(&mut self, _offset: usize, f: F) -> io::Result<usize>
+        where
+            F: Fn(&mut Self::ClosureWriter) -> io::Result<usize>,
+        {
+            f(self)
+        }
+
+        fn has_sufficient_buffer(&self, _size: u32) -> bool {
+            true
+        }
+    }
+
+    impl ZeroCopyWriter for TestWriter {
+        fn write_from(&mut self, _f: &mut File, _count: usize, _off: u64) -> io::Result<usize> {
+            Err(io::Error::from_raw_os_error(libc::ENOSYS))
+        }
+    }
+
+    struct TestMapper;
+
+    impl Mapper for TestMapper {
+        fn map(
+            &self,
+            _mem_offset: u64,
+            _size: usize,
+            _fd: &dyn AsRawFd,
+            _file_offset: u64,
+            _prot: Protection,
+        ) -> io::Result<()> {
+            Ok(())
+        }
+
+        fn unmap(&self, _offset: u64, _size: u64) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    struct TestDirIter;
+
+    impl DirectoryIterator for TestDirIter {
+        fn next(&mut self) -> Option<DirEntry> {
+            None
+        }
+    }
+
+    /// A file system that accepts the requests `Server` checks by itself and records the options
+    /// offered to `init`. Everything else fails with `ENOSYS`.
+    struct TestFs {
+        read_only: bool,
+        capable: Mutex<Option<FsOptions>>,
+    }
+
+    impl TestFs {
+        fn new(read_only: bool) -> Self {
+            TestFs {
+                read_only,
+                capable: Mutex::new(None),
+            }
+        }
+    }
+
+    impl FileSystem for TestFs {
+        type Inode = u64;
+        type Handle = u64;
+        type DirIter = TestDirIter;
+
+        fn is_read_only(&self) -> bool {
+            self.read_only
+        }
+
+        fn init(&self, capable: FsOptions) -> io::Result<FsOptions> {
+            *self.capable.lock().unwrap() = Some(capable);
+            Ok(capable)
+        }
+
+        fn access(&self, _ctx: Context, _inode: u64, _mask: u32) -> io::Result<()> {
+            Ok(())
+        }
+
+        fn set_up_mapping<M: Mapper>(
+            &self,
+            _ctx: Context,
+            _inode: u64,
+            _handle: u64,
+            _file_offset: u64,
+            _mem_offset: u64,
+            _size: usize,
+            _flags: u32,
+            _mapper: M,
+        ) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// Sends one request to `server` and returns the bytes of its reply, if any.
+    fn send(server: &Server<TestFs>, opcode: u32, body: &[u8]) -> Vec<u8> {
+        let header = InHeader {
+            len: (size_of::<InHeader>() + body.len()) as u32,
+            opcode,
+            unique: 1,
+            nodeid: 1,
+            ..Default::default()
+        };
+        let mut request = header.as_bytes().to_vec();
+        request.extend_from_slice(body);
+
+        let mut w = TestWriter::default();
+        // A malformed request makes `handle_message` fail without a reply.
+        let _ = server.handle_message(TestReader(io::Cursor::new(request)), &mut w, TestMapper);
+        w.0
+    }
+
+    /// Returns the errno of `reply`, `Some(0)` on success, or `None` if there was no reply.
+    fn reply_errno(reply: &[u8]) -> Option<i32> {
+        let (header, _) = OutHeader::read_from_prefix(reply).ok()?;
+        Some(-header.error)
+    }
+
+    const WRITE_OPCODES: [Opcode; 16] = [
+        Opcode::Setattr,
+        Opcode::Symlink,
+        Opcode::Mknod,
+        Opcode::Mkdir,
+        Opcode::Unlink,
+        Opcode::Rmdir,
+        Opcode::Rename,
+        Opcode::Rename2,
+        Opcode::Link,
+        Opcode::Write,
+        Opcode::Setxattr,
+        Opcode::Removexattr,
+        Opcode::Create,
+        Opcode::Fallocate,
+        Opcode::CopyFileRange,
+        Opcode::ChromeOsTmpfile,
+    ];
+
+    #[test]
+    fn read_only_rejects_write_opcodes() {
+        let server = Server::new(TestFs::new(true));
+        for op in WRITE_OPCODES {
+            assert_eq!(classify_opcode(op), OpcodeAccess::Write, "{op:?}");
+            assert_eq!(
+                reply_errno(&send(&server, op as u32, &[])),
+                Some(libc::EROFS),
+                "{op:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn read_only_rejects_only_write_opcodes() {
+        let server = Server::new(TestFs::new(true));
+        let mut rejected = 0;
+        // Opcodes are numbered from 1 upwards, except for the two at the top of the range.
+        for raw in (0..=64).chain([u32::MAX - 1, u32::MAX]) {
+            let Some(op) = Opcode::n(raw) else {
+                continue;
+            };
+            // Most requests are malformed without a body. Only an `EROFS` reply matters here.
+            if reply_errno(&send(&server, raw, &[])) == Some(libc::EROFS) {
+                assert!(WRITE_OPCODES.iter().any(|w| *w as u32 == raw), "{op:?}");
+                rejected += 1;
+            }
+        }
+        assert_eq!(rejected, WRITE_OPCODES.len());
+    }
+
+    #[test]
+    fn writable_forwards_write_opcodes() {
+        // `TestFs` does not implement `unlink`, so a forwarded request fails with `ENOSYS`.
+        let writable = Server::new(TestFs::new(false));
+        assert_eq!(
+            reply_errno(&send(&writable, Opcode::Unlink as u32, b"a\0")),
+            Some(libc::ENOSYS)
+        );
+
+        let read_only = Server::new(TestFs::new(true));
+        assert_eq!(
+            reply_errno(&send(&read_only, Opcode::Unlink as u32, b"a\0")),
+            Some(libc::EROFS)
+        );
+    }
+
+    #[test]
+    fn read_only_checks_open_flags() {
+        let open = |server: &Server<TestFs>, opcode: Opcode, flags: i32| {
+            let body = OpenIn {
+                flags: flags as u32,
+                ..Default::default()
+            };
+            reply_errno(&send(server, opcode as u32, body.as_bytes()))
+        };
+
+        let read_only = Server::new(TestFs::new(true));
+        assert_eq!(open(&read_only, Opcode::Open, libc::O_RDONLY), Some(0));
+        for flags in [
+            libc::O_WRONLY,
+            libc::O_RDWR,
+            libc::O_ACCMODE,
+            libc::O_RDONLY | libc::O_TRUNC,
+            libc::O_RDONLY | libc::O_CREAT,
+            libc::O_RDONLY | libc::O_TMPFILE,
+        ] {
+            assert_eq!(
+                open(&read_only, Opcode::Open, flags),
+                Some(libc::EROFS),
+                "flags {flags:#x}"
+            );
+        }
+        assert_eq!(
+            open(
+                &read_only,
+                Opcode::Opendir,
+                libc::O_RDONLY | libc::O_DIRECTORY
+            ),
+            Some(0)
+        );
+        assert_eq!(
+            open(&read_only, Opcode::Opendir, libc::O_TMPFILE | libc::O_RDWR),
+            Some(libc::EROFS)
+        );
+
+        let writable = Server::new(TestFs::new(false));
+        assert_eq!(
+            open(&writable, Opcode::Open, libc::O_RDWR | libc::O_TRUNC),
+            Some(0)
+        );
+    }
+
+    #[test]
+    fn read_only_checks_access_mask() {
+        let access = |server: &Server<TestFs>, mask: i32| {
+            let body = AccessIn {
+                mask: mask as u32,
+                ..Default::default()
+            };
+            reply_errno(&send(server, Opcode::Access as u32, body.as_bytes()))
+        };
+
+        let read_only = Server::new(TestFs::new(true));
+        assert_eq!(access(&read_only, libc::F_OK), Some(0));
+        assert_eq!(access(&read_only, libc::R_OK | libc::X_OK), Some(0));
+        assert_eq!(access(&read_only, libc::W_OK), Some(libc::EROFS));
+        assert_eq!(
+            access(&read_only, libc::R_OK | libc::W_OK),
+            Some(libc::EROFS)
+        );
+
+        let writable = Server::new(TestFs::new(false));
+        assert_eq!(access(&writable, libc::W_OK), Some(0));
+    }
+
+    #[test]
+    fn read_only_checks_mapping_flags() {
+        let map = |server: &Server<TestFs>, flags: SetUpMappingFlags| {
+            let body = SetUpMappingIn {
+                len: 4096,
+                flags: flags.bits(),
+                ..Default::default()
+            };
+            reply_errno(&send(server, Opcode::SetUpMapping as u32, body.as_bytes()))
+        };
+        let read_write = SetUpMappingFlags::READ | SetUpMappingFlags::WRITE;
+
+        let read_only = Server::new(TestFs::new(true));
+        assert_eq!(map(&read_only, SetUpMappingFlags::READ), Some(0));
+        assert_eq!(map(&read_only, read_write), Some(libc::EROFS));
+
+        let writable = Server::new(TestFs::new(false));
+        assert_eq!(map(&writable, read_write), Some(0));
+    }
+
+    #[test]
+    fn read_only_strips_init_options() {
+        let stripped = FsOptions::WRITEBACK_CACHE
+            | FsOptions::ZERO_MESSAGE_OPEN
+            | FsOptions::ZERO_MESSAGE_OPENDIR;
+        let offered = stripped | FsOptions::ASYNC_READ;
+
+        // Returns the options offered to the file system and the options enabled in the reply.
+        let init = |read_only: bool| {
+            let server = Server::new(TestFs::new(read_only));
+            let body = InitIn {
+                major: KERNEL_VERSION,
+                minor: KERNEL_MINOR_VERSION,
+                max_readahead: 0,
+                flags: offered.bits() as u32,
+            };
+            let reply = send(&server, Opcode::Init as u32, body.as_bytes());
+            assert_eq!(reply_errno(&reply), Some(0));
+            let (out, _) = InitOut::read_from_prefix(&reply[size_of::<OutHeader>()..]).unwrap();
+            let capable = server.fs.capable.lock().unwrap().unwrap();
+            (capable, FsOptions::from_bits_truncate(u64::from(out.flags)))
+        };
+
+        let (capable, enabled) = init(true);
+        assert_eq!(capable, FsOptions::ASYNC_READ);
+        assert!(enabled.contains(FsOptions::ASYNC_READ));
+        assert!(!enabled.intersects(stripped));
+
+        let (capable, enabled) = init(false);
+        assert_eq!(capable, offered);
+        assert!(enabled.contains(offered));
+    }
+
+    #[test]
+    fn is_read_only_open_allows_only_plain_read_only() {
+        assert!(is_read_only_open(libc::O_RDONLY));
+        assert!(is_read_only_open(libc::O_RDONLY | libc::O_DIRECTORY));
+        assert!(is_read_only_open(libc::O_RDONLY | libc::O_NONBLOCK));
+        for flags in [
+            libc::O_WRONLY,
+            libc::O_RDWR,
+            // Linux accepts access mode 3 and returns a descriptor that is only good for ioctls.
+            libc::O_ACCMODE,
+            libc::O_RDONLY | libc::O_TRUNC,
+            libc::O_RDONLY | libc::O_CREAT,
+            libc::O_RDONLY | libc::O_TMPFILE,
+            libc::O_RDWR | libc::O_TMPFILE,
+        ] {
+            assert!(!is_read_only_open(flags), "flags {flags:#x}");
+        }
     }
 }
 

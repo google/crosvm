@@ -1955,6 +1955,9 @@ pub struct RunCommand {
     ///        in case the when the host not allowing write to
     ///        /proc/<pid>/attr/fscreate, or guest directory does
     ///        not care about the security context.
+    ///     read_only=BOOL (alias: ro=BOOL) - Expose the shared directory
+    ///        read-only, rejecting all mutating FUSE operations with EROFS
+    ///        (default: false).
     ///     Options uid and gid are useful when the crosvm process
     ///     has no CAP_SETGID/CAP_SETUID but an identity mapping of
     ///     the current user/group between the VM and the host is
