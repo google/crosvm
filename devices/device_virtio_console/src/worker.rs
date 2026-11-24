@@ -107,9 +107,9 @@ pub struct Worker {
     // Currently running queues.
     queues: BTreeMap<usize, Queue>,
 
-    // Console ports indexed by port ID. At least port 0 will exist, and other ports may be
-    // available if `VIRTIO_CONSOLE_F_MULTIPORT` is enabled.
-    ports: Vec<WorkerPort>,
+    // Console ports indexed by port ID. Only port 0 exists without `VIRTIO_CONSOLE_F_MULTIPORT`;
+    // with it, unused port IDs are `None`.
+    ports: Vec<Option<WorkerPort>>,
 
     // Device-to-driver messages to be received by the driver via the control receiveq.
     pending_receive_control_msgs: VecDeque<ControlMsgBytes>,
@@ -120,7 +120,7 @@ pub struct Worker {
 
 impl Worker {
     pub fn new(
-        ports: Vec<WorkerPort>,
+        ports: Vec<Option<WorkerPort>>,
         worker_receiver: mpsc::Receiver<WorkerRequest>,
         worker_event: Event,
     ) -> anyhow::Result<Self> {
@@ -129,8 +129,10 @@ impl Worker {
         wait_ctx.add(&worker_event, Token::WorkerRequest)?;
 
         for (index, port) in ports.iter().enumerate() {
-            let port_id = index as u32;
-            wait_ctx.add(&port.in_avail_evt, Token::InputAvailable(port_id))?;
+            if let Some(port) = port {
+                let port_id = index as u32;
+                wait_ctx.add(&port.in_avail_evt, Token::InputAvailable(port_id))?;
+            }
         }
 
         Ok(Worker {
@@ -158,19 +160,29 @@ impl Worker {
             for event in events.iter().filter(|e| e.is_readable) {
                 match event.token {
                     Token::TransmitQueueAvailable(port_id) => {
-                        if let (Some(port), Some(transmitq)) = (
-                            self.ports.get_mut(port_id as usize),
-                            transmitq_idx(port_id).and_then(|idx| self.queues.get_mut(&idx)),
-                        ) {
+                        if let Some(transmitq) =
+                            transmitq_idx(port_id).and_then(|idx| self.queues.get_mut(&idx))
+                        {
                             transmitq
                                 .event()
                                 .wait()
                                 .context("failed reading transmit queue Event")?;
-                            process_transmit_queue(transmitq, &mut port.output);
+                            // Data sent on an unused port ID is discarded.
+                            match self
+                                .ports
+                                .get_mut(port_id as usize)
+                                .and_then(Option::as_mut)
+                            {
+                                Some(port) => process_transmit_queue(transmitq, &mut port.output),
+                                None => process_transmit_queue(transmitq, &mut std::io::sink()),
+                            }
                         }
                     }
                     Token::ReceiveQueueAvailable(port_id) | Token::InputAvailable(port_id) => {
-                        let port = self.ports.get_mut(port_id as usize);
+                        let port = self
+                            .ports
+                            .get_mut(port_id as usize)
+                            .and_then(Option::as_mut);
                         let receiveq =
                             receiveq_idx(port_id).and_then(|idx| self.queues.get_mut(&idx));
 
@@ -258,7 +270,7 @@ impl Worker {
         if let Some(port_id) = receiveq_port_id(idx) {
             self.wait_ctx
                 .add(queue.event(), Token::ReceiveQueueAvailable(port_id))?;
-            if let Some(port) = self.ports.get(port_id as usize) {
+            if let Some(port) = self.ports.get(port_id as usize).and_then(Option::as_ref) {
                 let mut input_buffer = port.input_buffer.lock();
                 if !input_buffer.is_empty() {
                     process_receive_queue(&mut input_buffer, &port.in_space_evt, &mut queue);
@@ -293,13 +305,13 @@ impl Worker {
 }
 
 pub struct WorkerHandle {
-    worker_thread: WorkerThread<Vec<WorkerPort>>,
+    worker_thread: WorkerThread<Vec<Option<WorkerPort>>>,
     worker_sender: mpsc::Sender<WorkerRequest>,
     worker_event: Event,
 }
 
 impl WorkerHandle {
-    pub fn new(ports: Vec<WorkerPort>) -> anyhow::Result<Self> {
+    pub fn new(ports: Vec<Option<WorkerPort>>) -> anyhow::Result<Self> {
         let worker_event = Event::new().context("Event::new")?;
         let worker_event_clone = worker_event.try_clone().context("Event::try_clone")?;
         let (worker_sender, worker_receiver) = mpsc::channel();
@@ -343,7 +355,7 @@ impl WorkerHandle {
         response_receiver.recv().context("mpsc::Receiver::recv")
     }
 
-    pub fn stop(self) -> Vec<WorkerPort> {
+    pub fn stop(self) -> Vec<Option<WorkerPort>> {
         self.worker_thread.stop()
     }
 }

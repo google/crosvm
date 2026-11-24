@@ -23,14 +23,15 @@ use crate::worker::WorkerPort;
 
 pub struct ConsoleDevice {
     avail_features: u64,
-    pub(crate) ports: Vec<ConsolePort>,
+    /// Ports indexed by port ID. A `None` slot is never advertised to the driver.
+    pub(crate) ports: Vec<Option<ConsolePort>>,
     worker: Option<WorkerHandle>,
 }
 
 #[derive(Serialize, Deserialize)]
 pub struct ConsoleSnapshot {
     avail_features: u64,
-    pub(super) ports: Vec<ConsolePortSnapshot>,
+    pub(super) ports: Vec<Option<ConsolePortSnapshot>>,
 }
 
 impl ConsoleDevice {
@@ -38,17 +39,20 @@ impl ConsoleDevice {
     pub fn new_single_port(protection_type: ProtectionType, port: ConsolePort) -> ConsoleDevice {
         ConsoleDevice {
             avail_features: base_features(protection_type),
-            ports: vec![port],
+            ports: vec![Some(port)],
             worker: None,
         }
     }
 
     /// Create a console device with the multiport feature enabled.
+    ///
+    /// `ports` is indexed by port ID and its length is `max_nr_ports`. `None` slots are left
+    /// unused.
     pub fn new_multi_port(
         protection_type: ProtectionType,
-        ports: Vec<ConsolePort>,
+        ports: Vec<Option<ConsolePort>>,
     ) -> ConsoleDevice {
-        // Port 0 must always exist.
+        // The port 0 queues always exist, so `max_nr_ports` must be at least 1.
         assert!(!ports.is_empty());
 
         let avail_features = base_features(protection_type) | (1 << VIRTIO_CONSOLE_F_MULTIPORT);
@@ -92,7 +96,11 @@ impl ConsoleDevice {
     }
 
     pub fn keep_rds(&self) -> Vec<RawDescriptor> {
-        self.ports.iter().flat_map(ConsolePort::keep_rds).collect()
+        self.ports
+            .iter()
+            .flatten()
+            .flat_map(ConsolePort::keep_rds)
+            .collect()
     }
 
     fn ensure_worker_started(&mut self) -> &mut WorkerHandle {
@@ -100,7 +108,7 @@ impl ConsoleDevice {
             let ports = self
                 .ports
                 .iter_mut()
-                .map(WorkerPort::from_console_port)
+                .map(|port| port.as_mut().map(WorkerPort::from_console_port))
                 .collect();
             WorkerHandle::new(ports).expect("failed to create console worker")
         })
@@ -110,7 +118,9 @@ impl ConsoleDevice {
         if let Some(worker) = self.worker.take() {
             let ports = worker.stop();
             for (worker_port, port) in ports.into_iter().zip(self.ports.iter_mut()) {
-                worker_port.into_console_port(port);
+                if let (Some(worker_port), Some(port)) = (worker_port, port) {
+                    worker_port.into_console_port(port);
+                }
             }
         }
     }
@@ -136,22 +146,23 @@ impl ConsoleDevice {
     }
 
     pub fn start_input_threads(&mut self) {
-        for port in self.ports.iter_mut() {
+        for port in self.ports.iter_mut().flatten() {
             port.start_input_thread();
         }
     }
 
     pub fn stop_input_threads(&mut self) {
-        for port in self.ports.iter_mut() {
+        for port in self.ports.iter_mut().flatten() {
             port.stop_input_thread();
         }
     }
 
     pub fn snapshot(&mut self) -> anyhow::Result<ConsoleSnapshot> {
-        let mut ports = Vec::new();
-        for port in &mut self.ports {
-            ports.push(port.snapshot());
-        }
+        let ports = self
+            .ports
+            .iter_mut()
+            .map(|port| port.as_mut().map(ConsolePort::snapshot))
+            .collect();
 
         Ok(ConsoleSnapshot {
             avail_features: self.avail_features,
@@ -166,9 +177,25 @@ impl ConsoleDevice {
             self.avail_features,
             snap.avail_features,
         );
+        anyhow::ensure!(
+            self.ports.len() == snap.ports.len(),
+            "Virtio console incorrect port count for restore: Expected: {}, Actual: {}",
+            self.ports.len(),
+            snap.ports.len(),
+        );
+        for (id, (port, port_snap)) in self.ports.iter().zip(snap.ports.iter()).enumerate() {
+            anyhow::ensure!(
+                port.is_some() == port_snap.is_some(),
+                "Virtio console port {id} occupancy mismatch for restore: Expected: {}, Actual: {}",
+                port.is_some(),
+                port_snap.is_some(),
+            );
+        }
 
         for (port, port_snap) in self.ports.iter_mut().zip(snap.ports.iter()) {
-            port.restore(port_snap);
+            if let (Some(port), Some(port_snap)) = (port, port_snap) {
+                port.restore(port_snap);
+            }
         }
 
         Ok(())

@@ -134,6 +134,7 @@ pub use self::serial_device::SerialDevice;
 pub use self::serial_device::SerialHardware;
 pub use self::serial_device::SerialParameters;
 pub use self::serial_device::SerialType;
+pub use self::serial_device::VirtioConsolePortParameters;
 pub use self::smccc_trng::SmcccTrng;
 pub use self::suspendable::DeviceState;
 pub use self::suspendable::Suspendable;

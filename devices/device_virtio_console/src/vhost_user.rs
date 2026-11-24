@@ -177,7 +177,10 @@ fn create_vu_multi_port_device(
         })
         .collect::<anyhow::Result<Vec<_>>>()?;
 
-    let device = ConsoleDevice::new_multi_port(ProtectionType::Unprotected, ports);
+    let device = ConsoleDevice::new_multi_port(
+        ProtectionType::Unprotected,
+        ports.into_iter().map(Some).collect(),
+    );
 
     Ok(VhostUserConsoleDevice {
         console: device,

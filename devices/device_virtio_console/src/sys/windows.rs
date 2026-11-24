@@ -25,10 +25,15 @@ use devices::SerialDevice;
 use hypervisor::ProtectionType;
 use sync::Mutex;
 
+use crate::port::ConsolePort;
+use crate::port::ConsolePortInfo;
 use crate::port::MAX_INPUT_BUFFER_BYTES;
 use crate::Console;
 
 impl SerialDevice for Console {
+    const USES_INTERRUPT_EVT: bool = false;
+    const USES_SYNC: bool = false;
+
     fn new(
         protection_type: ProtectionType,
         _event: Event,
@@ -65,6 +70,49 @@ impl SerialDevice for Console {
             keep_rds,
             options.pci_address,
             options.max_queue_sizes,
+        )
+    }
+}
+
+impl SerialDevice for ConsolePort {
+    const USES_INTERRUPT_EVT: bool = false;
+    const USES_SYNC: bool = false;
+
+    fn new(
+        _protection_type: ProtectionType,
+        _event: Event,
+        _input: Option<Box<dyn SerialInput>>,
+        out: Option<Box<dyn io::Write + Send>>,
+        // TODO(b/171331752): connect filesync functionality.
+        _sync: Option<Box<dyn FileSync + Send>>,
+        options: SerialOptions,
+        keep_rds: Vec<RawDescriptor>,
+    ) -> ConsolePort {
+        let info = ConsolePortInfo {
+            name: options.name,
+            console: options.console,
+        };
+        ConsolePort::new(None, out, Some(info), keep_rds)
+    }
+
+    /// Constructs a console port with named pipe as input/output connections.
+    fn new_with_pipe(
+        _protection_type: ProtectionType,
+        _interrupt_evt: Event,
+        pipe_in: named_pipes::PipeConnection,
+        pipe_out: named_pipes::PipeConnection,
+        options: SerialOptions,
+        keep_rds: Vec<RawDescriptor>,
+    ) -> ConsolePort {
+        let info = ConsolePortInfo {
+            name: options.name,
+            console: options.console,
+        };
+        ConsolePort::new(
+            Some(Box::new(pipe_in)),
+            Some(Box::new(pipe_out)),
+            Some(info),
+            keep_rds,
         )
     }
 }

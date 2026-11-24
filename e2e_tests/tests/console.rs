@@ -261,3 +261,102 @@ fn vhost_user_console_check_input() -> anyhow::Result<()> {
     run_vhost_user_console_multiport_test_input(config)?;
     Ok(())
 }
+
+/// Lists `(device, name)` pairs for every named virtio-console port in the guest.
+fn named_virtio_ports(vm: &mut TestVm) -> anyhow::Result<Vec<(String, String)>> {
+    let out = vm.exec_in_guest(
+        "for p in /sys/class/virtio-ports/*; do \
+            [ -f \"$p/name\" ] && echo \"$(basename \"$p\") $(cat \"$p/name\")\"; \
+         done; true",
+    )?;
+    Ok(out
+        .stdout
+        .lines()
+        .filter_map(|l| l.split_once(' '))
+        .map(|(dev, name)| (dev.to_string(), name.to_string()))
+        .collect())
+}
+
+/// Tests a built-in multiport virtio-console device: its `--virtio-console-port` ports keep their
+/// IDs (leaving unused IDs empty), expose their names in sysfs, and carry data in both directions.
+fn run_builtin_console_multiport_test(config: VmConfig) -> anyhow::Result<()> {
+    let temp_dir = TempDir::new()?;
+    // Port ID 1 is left unused.
+    let ports = [("port0", 0), ("port2", 2)];
+
+    let mut extra_args = vec![
+        "--mem".to_owned(),
+        "512".to_owned(),
+        "--serial".to_owned(),
+        "hardware=virtio-console,num=2,multiport,max-ports=3".to_owned(),
+    ];
+    let mut monitors = vec![];
+    for (idx, (name, id)) in ports.iter().enumerate() {
+        let out_fifo = temp_dir.path().join(format!("{name}.out"));
+        let in_fifo = temp_dir.path().join(format!("{name}.in"));
+        monitors.push(generate_workthread_to_monitor_fifo(
+            idx,
+            out_fifo.clone(),
+            in_fifo.clone(),
+        ));
+        extra_args.push("--virtio-console-port".to_owned());
+        extra_args.push(format!(
+            "type=file,name={name},id={id},path={},input={}",
+            out_fifo.display(),
+            in_fifo.display(),
+        ));
+    }
+
+    let mut vm = TestVm::new(config.extra_args(extra_args)).unwrap();
+    vm.exec_in_guest("mount -t sysfs sysfs /sys")?;
+
+    let named_ports = named_virtio_ports(&mut vm)?;
+    let devs: Vec<&str> = ports
+        .iter()
+        .map(|(name, _)| {
+            named_ports
+                .iter()
+                .find(|(_, n)| n == name)
+                .map(|(dev, _)| dev.as_str())
+                .unwrap_or_else(|| panic!("port {name} not found in {named_ports:?}"))
+        })
+        .collect();
+    // Both ports are on one device, vport<D>p<ID>, and port ID 1 does not exist.
+    let split = |dev: &str| {
+        dev.rsplit_once('p')
+            .map(|(d, id)| (d.to_string(), id.to_string()))
+            .unwrap()
+    };
+    let (device0, id0) = split(devs[0]);
+    let (device2, id2) = split(devs[1]);
+    assert_eq!(device0, device2, "{named_ports:?}");
+    assert_eq!((id0.as_str(), id2.as_str()), ("0", "2"), "{named_ports:?}");
+    let port1 = vm
+        .exec_in_guest(&format!(
+            "test -e /sys/class/virtio-ports/{device0}p1 && echo present || echo absent"
+        ))?
+        .stdout;
+    assert_eq!(port1.trim_end(), "absent", "{named_ports:?}");
+
+    let file_fd = 5;
+    for ((name, _), dev) in ports.iter().zip(devs) {
+        let result = vm
+            .exec_in_guest(&format!(
+                "exec {file_fd}<>/dev/{dev} && echo \"hello {name}\" >&{file_fd} \
+                 && head -1 <&{file_fd}"
+            ))?
+            .stdout;
+        vm.exec_in_guest(&format!("exec {file_fd}>&-"))?;
+        assert_eq!(result.trim_end(), format!("hello {name}").to_uppercase());
+    }
+
+    for monitor in monitors {
+        monitor.stop();
+    }
+    Ok(())
+}
+
+#[test]
+fn builtin_console_multiport_names_and_io() -> anyhow::Result<()> {
+    run_builtin_console_multiport_test(VmConfig::new())
+}

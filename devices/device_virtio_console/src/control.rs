@@ -65,7 +65,7 @@ fn control_msg(id: u32, event: u16, value: u16, extra_bytes: &[u8]) -> ControlMs
 
 fn process_control_msg(
     ctrl_msg: virtio_console_control,
-    ports: &[WorkerPort],
+    ports: &[Option<WorkerPort>],
     pending_receive_control_msgs: &mut VecDeque<ControlMsgBytes>,
 ) -> anyhow::Result<()> {
     let id = ctrl_msg.id.to_native();
@@ -83,7 +83,8 @@ fn process_control_msg(
                 return Ok(());
             }
 
-            for index in 0..ports.len() {
+            // Only populated port IDs are added; the rest stay free.
+            for (index, _) in ports.iter().enumerate().filter(|(_, port)| port.is_some()) {
                 let port_id = index as u32;
                 pending_receive_control_msgs.push_back(control_msg(
                     port_id,
@@ -102,6 +103,7 @@ fn process_control_msg(
 
             let port = ports
                 .get(id as usize)
+                .and_then(Option::as_ref)
                 .with_context(|| format!("invalid port id {id}"))?;
 
             if !check_control_capacity(pending_receive_control_msgs, ports.len()) {
@@ -153,7 +155,7 @@ fn process_control_msg(
 
 pub fn process_control_transmit_queue(
     queue: &mut Queue,
-    ports: &[WorkerPort],
+    ports: &[Option<WorkerPort>],
     pending_receive_control_msgs: &mut VecDeque<ControlMsgBytes>,
 ) {
     let mut needs_interrupt = false;
@@ -259,9 +261,9 @@ mod tests {
             Vec::new(),
         );
         let ports = vec![
-            WorkerPort::from_console_port(&mut p0),
-            WorkerPort::from_console_port(&mut p1),
-            WorkerPort::from_console_port(&mut p2),
+            Some(WorkerPort::from_console_port(&mut p0)),
+            Some(WorkerPort::from_console_port(&mut p1)),
+            Some(WorkerPort::from_console_port(&mut p2)),
         ];
 
         // DEVICE_READY should only advertise DEVICE_ADD for each port (never PORT_NAME before
@@ -372,7 +374,7 @@ mod tests {
             }),
             Vec::new(),
         );
-        let ports = vec![WorkerPort::from_console_port(&mut p0)];
+        let ports = vec![Some(WorkerPort::from_console_port(&mut p0))];
         let cap = max_pending_control_msgs(ports.len());
         assert_eq!(cap, 64);
 
@@ -407,5 +409,51 @@ mod tests {
         pending.clear();
         process_control_msg(port_ready, &ports, &mut pending).unwrap();
         assert_eq!(pending.len(), 2);
+    }
+
+    #[test]
+    fn test_empty_port_slots_are_not_added() {
+        let mut p1 = ConsolePort::new(
+            None,
+            None,
+            Some(ConsolePortInfo {
+                console: false,
+                name: Some("only-port".to_string()),
+            }),
+            Vec::new(),
+        );
+        let ports = vec![None, Some(WorkerPort::from_console_port(&mut p1)), None];
+
+        let mut pending = VecDeque::new();
+        process_control_msg(
+            virtio_console_control {
+                id: 0.into(),
+                event: VIRTIO_CONSOLE_DEVICE_READY.into(),
+                value: 1.into(),
+            },
+            &ports,
+            &mut pending,
+        )
+        .unwrap();
+        assert_eq!(pending.len(), 1);
+        assert_eq!(
+            decode_msg(&pending.pop_front().unwrap()),
+            (1, VIRTIO_CONSOLE_DEVICE_ADD, 0, &[][..])
+        );
+
+        // The driver never sees ports 0 and 2, so PORT_READY for them is rejected.
+        for id in [0u32, 2] {
+            process_control_msg(
+                virtio_console_control {
+                    id: id.into(),
+                    event: VIRTIO_CONSOLE_PORT_READY.into(),
+                    value: 1.into(),
+                },
+                &ports,
+                &mut pending,
+            )
+            .expect_err("PORT_READY for an unused port id should fail");
+        }
+        assert!(pending.is_empty());
     }
 }

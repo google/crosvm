@@ -14,6 +14,8 @@ pub mod worker;
 mod sys;
 
 use std::collections::BTreeMap;
+#[cfg(any(target_os = "android", target_os = "linux"))]
+use std::collections::BTreeSet;
 
 use anyhow::Context;
 #[cfg(any(target_os = "android", target_os = "linux"))]
@@ -36,6 +38,7 @@ use devices::PciAddress;
 use devices::SerialParameters;
 #[cfg(any(target_os = "android", target_os = "linux"))]
 use devices::SerialType;
+use devices::VirtioConsolePortParameters;
 use devices::VirtioDeviceArgs;
 use devices::VirtioDeviceModule;
 
@@ -44,6 +47,14 @@ use crate::device::ConsoleSnapshot;
 use crate::port::ConsolePort;
 
 const QUEUE_SIZE: u16 = 256;
+// Control queues only exchange small virtio_console_control messages; keeping them smaller than
+// data queues avoids pre-allocating a full page per descriptor for `QUEUE_SIZE` control buffers.
+const CONTROL_QUEUE_SIZE: u16 = 32;
+
+/// Largest `max_nr_ports` of a multiport device. A device with N ports has 2 * N + 2 queue
+/// eventfds plus up to 2 backend descriptors per port, all of which must fit within Minijail's
+/// 128 preserved-FD limit alongside the fixed transport and sandbox descriptors.
+pub const MAX_MULTIPORT_PORTS: u32 = 16;
 
 /// Virtio console device.
 pub struct Console {
@@ -77,6 +88,52 @@ impl Console {
             max_queue_sizes,
             pci_address,
         }
+    }
+
+    /// Creates a multiport console. `ports` is indexed by port ID, and its length is
+    /// `max_nr_ports`.
+    fn new_multi_port(
+        protection_type: ProtectionType,
+        ports: Vec<Option<ConsolePort>>,
+        pci_address: Option<PciAddress>,
+        max_queue_sizes: Option<Vec<u16>>,
+    ) -> anyhow::Result<Console> {
+        anyhow::ensure!(
+            !ports.is_empty() && ports.len() <= MAX_MULTIPORT_PORTS as usize,
+            "multiport console needs 1 to {MAX_MULTIPORT_PORTS} ports, got {}",
+            ports.len()
+        );
+        let console = ConsoleDevice::new_multi_port(protection_type, ports);
+        // Queues 2 and 3 are the control receiveq and transmitq.
+        let max_queue_sizes = max_queue_sizes.unwrap_or_else(|| {
+            (0..console.max_queues())
+                .map(|idx| {
+                    if idx == 2 || idx == 3 {
+                        CONTROL_QUEUE_SIZE
+                    } else {
+                        QUEUE_SIZE
+                    }
+                })
+                .collect()
+        });
+        anyhow::ensure!(
+            max_queue_sizes.len() == console.max_queues(),
+            "expected {} queue sizes for multiport console, got {}",
+            console.max_queues(),
+            max_queue_sizes.len()
+        );
+        for qs in &max_queue_sizes {
+            anyhow::ensure!(
+                qs.is_power_of_two(),
+                "virtio-console max_queue_sizes must be powers of two, got {qs}"
+            );
+        }
+
+        Ok(Console {
+            console,
+            max_queue_sizes,
+            pci_address,
+        })
     }
 }
 
@@ -170,7 +227,54 @@ impl VirtioDevice for Console {
 }
 
 #[derive(serde::Serialize, serde::Deserialize)]
-pub struct VirtioConsoleModule(pub SerialParameters);
+pub enum VirtioConsoleModule {
+    Single(SerialParameters),
+    /// A multiport device. `ports` is indexed by port ID, and its length is `max_nr_ports`.
+    Multi {
+        device: SerialParameters,
+        ports: Vec<Option<VirtioConsolePortParameters>>,
+    },
+}
+
+impl VirtioConsoleModule {
+    fn create_console(&self, protection_type: ProtectionType) -> anyhow::Result<Console> {
+        let evt = Event::new().context("failed to create event")?;
+        match self {
+            VirtioConsoleModule::Single(params) => {
+                let mut keep_rds = Vec::new();
+                params
+                    .create_serial_device::<Console>(protection_type, &evt, &mut keep_rds)
+                    .context("failed to create console device")
+            }
+            VirtioConsoleModule::Multi { device, ports } => {
+                let ports = ports
+                    .iter()
+                    .enumerate()
+                    .map(|(id, port)| {
+                        port.as_ref()
+                            .map(|port| {
+                                let mut keep_rds = Vec::new();
+                                port.to_serial_parameters()
+                                    .create_serial_device::<ConsolePort>(
+                                        protection_type,
+                                        &evt,
+                                        &mut keep_rds,
+                                    )
+                                    .with_context(|| format!("failed to create console port {id}"))
+                            })
+                            .transpose()
+                    })
+                    .collect::<anyhow::Result<Vec<_>>>()?;
+                Console::new_multi_port(
+                    protection_type,
+                    ports,
+                    device.pci_address,
+                    device.max_queue_sizes.clone(),
+                )
+            }
+        }
+    }
+}
 
 impl VirtioDeviceModule for VirtioConsoleModule {
     fn sort_name(&self) -> &'static str {
@@ -178,13 +282,7 @@ impl VirtioDeviceModule for VirtioConsoleModule {
     }
 
     fn create(&self, args: &mut VirtioDeviceArgs<'_>) -> anyhow::Result<Box<dyn VirtioDevice>> {
-        let mut keep_rds = Vec::new();
-        let evt = Event::new().context("failed to create event")?;
-        Ok(Box::new(
-            self.0
-                .create_serial_device::<Console>(args.protection_type, &evt, &mut keep_rds)
-                .context("failed to create console device")?,
-        ))
+        Ok(Box::new(self.create_console(args.protection_type)?))
     }
 
     #[cfg(any(target_os = "android", target_os = "linux"))]
@@ -195,17 +293,35 @@ impl VirtioDeviceModule for VirtioConsoleModule {
         let Some(jail_config) = jail_config else {
             return Ok(None);
         };
-        create_jail(
-            &self.0,
-            jail_config,
-            &devices::virtio::VirtioDeviceType::Regular.seccomp_policy_file("serial"),
-        )
+        let policy = devices::virtio::VirtioDeviceType::Regular.seccomp_policy_file("serial");
+        match self {
+            VirtioConsoleModule::Single(params) => {
+                create_jail_for_ports(std::slice::from_ref(params), jail_config, &policy)
+            }
+            VirtioConsoleModule::Multi { ports, .. } => {
+                let params: Vec<SerialParameters> = ports
+                    .iter()
+                    .flatten()
+                    .map(VirtioConsolePortParameters::to_serial_parameters)
+                    .collect();
+                create_jail_for_ports(&params, jail_config, &policy)
+            }
+        }
     }
 }
 
 #[cfg(any(target_os = "android", target_os = "linux"))]
 pub fn create_jail(
     params: &SerialParameters,
+    jail_config: &jail::JailConfig,
+    policy: &str,
+) -> anyhow::Result<Option<minijail::Minijail>> {
+    create_jail_for_ports(std::slice::from_ref(params), jail_config, policy)
+}
+
+#[cfg(any(target_os = "android", target_os = "linux"))]
+fn create_jail_for_ports(
+    params_list: &[SerialParameters],
     jail_config: &jail::JailConfig,
     policy: &str,
 ) -> anyhow::Result<Option<minijail::Minijail>> {
@@ -216,13 +332,16 @@ pub fn create_jail(
         jail::MAX_OPEN_FILES_DEFAULT,
         &config,
     )?;
-    if let Some(path) = &params.path {
-        if let SerialType::SystemSerialType = params.type_ {
-            if let Some(parent) = path.as_path().parent() {
-                if parent.exists() {
-                    info!("Bind mounting dir {}", parent.display());
-                    jail.mount_bind(parent, parent, true)
-                        .context("failed to add bind mounts for console device")?;
+    let mut mounted_parents = BTreeSet::new();
+    for params in params_list {
+        if let Some(path) = &params.path {
+            if let SerialType::SystemSerialType = params.type_ {
+                if let Some(parent) = path.as_path().parent() {
+                    if parent.exists() && mounted_parents.insert(parent.to_path_buf()) {
+                        info!("Bind mounting dir {}", parent.display());
+                        jail.mount_bind(parent, parent, true)
+                            .context("failed to add bind mounts for console device")?;
+                    }
                 }
             }
         }
@@ -311,6 +430,12 @@ pub(crate) mod tests {
         const VIRTQ_DESC_F_WRITE: u16 = 0x2;
 
         pub(crate) fn new(buf_len: u32) -> Self {
+            Self::with_desc_flags(buf_len, Self::VIRTQ_DESC_F_WRITE)
+        }
+
+        /// Creates the queue with a descriptor that has `flags`; 0 makes it device-readable, as
+        /// on a transmitq.
+        fn with_desc_flags(buf_len: u32, flags: u16) -> Self {
             #[derive(Copy, Clone, FromBytes, Immutable, IntoBytes, KnownLayout)]
             #[repr(C)]
             struct Desc {
@@ -326,7 +451,7 @@ pub(crate) mod tests {
             let desc = Desc {
                 addr: Self::BUF_ADDR.into(),
                 len: buf_len.into(),
-                flags: Self::VIRTQ_DESC_F_WRITE.into(),
+                flags: flags.into(),
                 next: 0.into(),
             };
             mem.write_obj_at_addr(desc, GuestAddress(Self::DESC_ADDR))
@@ -368,7 +493,7 @@ pub(crate) mod tests {
     }
 
     fn modify_device(_context: &mut ConsoleContext, b: &mut Console) {
-        let input_buffer = b.console.ports[0].clone_input_buffer();
+        let input_buffer = b.console.ports[0].as_ref().unwrap().clone_input_buffer();
         input_buffer.lock().push_back(0);
     }
 
@@ -422,7 +547,10 @@ pub(crate) mod tests {
     fn test_inactive_sleep_resume() {
         let (_ctx, mut device) = create_device();
 
-        let input_buffer = device.console.ports[0].clone_input_buffer();
+        let input_buffer = device.console.ports[0]
+            .as_ref()
+            .unwrap()
+            .clone_input_buffer();
 
         // Initialize the device, starting the input thread, but don't activate any queues.
         device.on_device_sandboxed();
@@ -439,7 +567,7 @@ pub(crate) mod tests {
         let snapshot: ConsoleSnapshot =
             AnySnapshot::from_any(snapshot).expect("failed to deserialize snapshot");
 
-        assert_eq!(snapshot.ports[0].input_buffer, b"Hello");
+        assert_eq!(snapshot.ports[0].as_ref().unwrap().input_buffer, b"Hello");
 
         // Wake up the device, which should start the input thread again.
         device.virtio_wake(None).expect("failed to wake");
@@ -486,8 +614,15 @@ pub(crate) mod tests {
         );
         device.on_device_sandboxed();
 
-        let input_buffer = device.console.ports[0].clone_input_buffer();
-        let in_space_evt = device.console.ports[0].clone_in_space_evt().unwrap();
+        let input_buffer = device.console.ports[0]
+            .as_ref()
+            .unwrap()
+            .clone_input_buffer();
+        let in_space_evt = device.console.ports[0]
+            .as_mut()
+            .unwrap()
+            .clone_in_space_evt()
+            .unwrap();
         let payload: Vec<u8> = (0..(512 * 1024)).map(|i| (i % 251) as u8).collect();
         let mut total_written = 0usize;
         let mut saw_would_block = false;
@@ -612,7 +747,10 @@ pub(crate) mod tests {
         let payload = b"hello after wouldblock";
         host_tx.write_all(payload).unwrap();
 
-        let input_buffer = device.console.ports[0].clone_input_buffer();
+        let input_buffer = device.console.ports[0]
+            .as_ref()
+            .unwrap()
+            .clone_input_buffer();
         let deadline = Instant::now() + Duration::from_secs(5);
         while input_buffer.lock().len() < payload.len() && Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(1));
@@ -647,7 +785,10 @@ pub(crate) mod tests {
         );
         device.on_device_sandboxed();
 
-        let input_buffer = device.console.ports[0].clone_input_buffer();
+        let input_buffer = device.console.ports[0]
+            .as_ref()
+            .unwrap()
+            .clone_input_buffer();
         let mut written = 0usize;
         let deadline = Instant::now() + Duration::from_secs(5);
         while written < MAX_INPUT_BUFFER_BYTES && Instant::now() < deadline {
@@ -705,7 +846,7 @@ pub(crate) mod tests {
         let snapshot: ConsoleSnapshot =
             AnySnapshot::from_any(snapshot).expect("failed to deserialize snapshot");
         assert_eq!(
-            snapshot.ports[0].input_buffer,
+            snapshot.ports[0].as_ref().unwrap().input_buffer,
             &payload[..MAX_INPUT_BUFFER_BYTES + tail_written]
         );
         device.virtio_wake(None).expect("failed to wake");
@@ -722,7 +863,10 @@ pub(crate) mod tests {
             .map(|i| (i % 251) as u8)
             .collect();
         let (mut host_tx, device, _tail_written) = fill_console_input_to_cap(&payload);
-        let input_buffer = device.console.ports[0].clone_input_buffer();
+        let input_buffer = device.console.ports[0]
+            .as_ref()
+            .unwrap()
+            .clone_input_buffer();
 
         drop(device);
         assert_eq!(input_buffer.lock().len(), MAX_INPUT_BUFFER_BYTES);
@@ -745,7 +889,10 @@ pub(crate) mod tests {
             .map(|i| (i % 251) as u8)
             .collect();
         let (mut host_tx, mut device, _) = fill_console_input_to_cap(&payload);
-        let input_buffer = device.console.ports[0].clone_input_buffer();
+        let input_buffer = device.console.ports[0]
+            .as_ref()
+            .unwrap()
+            .clone_input_buffer();
 
         let TestRxQueue { mut guest, queue } = TestRxQueue::new(4096);
         device
@@ -796,5 +943,291 @@ pub(crate) mod tests {
         assert_eq!(input_buffer.lock().len(), expected_len);
 
         device.reset().unwrap();
+    }
+
+    #[test]
+    fn test_virtio_console_module_single_and_multiport() {
+        use devices::virtio::device_constants::console::virtio_console_config;
+        use devices::virtio::device_constants::console::VIRTIO_CONSOLE_F_MULTIPORT;
+        use devices::SerialHardware;
+        use devices::SerialType;
+        use zerocopy::FromBytes;
+
+        fn max_nr_ports(console: &Console) -> u32 {
+            let mut cfg_bytes = vec![0u8; std::mem::size_of::<virtio_console_config>()];
+            console.read_config(0, &mut cfg_bytes);
+            virtio_console_config::read_from_bytes(&cfg_bytes)
+                .unwrap()
+                .max_nr_ports
+                .to_native()
+        }
+
+        let multiport_device = SerialParameters {
+            type_: SerialType::Sink,
+            hardware: SerialHardware::VirtioConsole,
+            multiport: true,
+            ..Default::default()
+        };
+        let port = |name: &str, console: bool| VirtioConsolePortParameters {
+            type_: SerialType::Sink,
+            name: Some(name.to_string()),
+            console,
+            ..Default::default()
+        };
+
+        // Single-port module stays unchanged (2 queues, no VIRTIO_CONSOLE_F_MULTIPORT).
+        let single = VirtioConsoleModule::Single(SerialParameters {
+            type_: SerialType::Sink,
+            hardware: SerialHardware::VirtioConsole,
+            ..Default::default()
+        })
+        .create_console(ProtectionType::Unprotected)
+        .unwrap();
+        assert_eq!(single.features() & (1 << VIRTIO_CONSOLE_F_MULTIPORT), 0);
+        assert_eq!(single.queue_max_sizes(), &[QUEUE_SIZE, QUEUE_SIZE]);
+
+        // A multiport device takes device-level pci-address and max-queue-sizes.
+        let pci_addr = PciAddress {
+            bus: 0,
+            dev: 5,
+            func: 0,
+        };
+        let one_port = VirtioConsoleModule::Multi {
+            device: SerialParameters {
+                pci_address: Some(pci_addr),
+                max_queue_sizes: Some(vec![128, 64, 16, 16]),
+                ..multiport_device.clone()
+            },
+            ports: vec![Some(port("ctrl", false))],
+        }
+        .create_console(ProtectionType::Unprotected)
+        .unwrap();
+        assert_ne!(one_port.features() & (1 << VIRTIO_CONSOLE_F_MULTIPORT), 0);
+        assert_eq!(one_port.queue_max_sizes(), &[128, 64, 16, 16]);
+        assert_eq!(one_port.pci_address(), Some(pci_addr));
+        assert_eq!(max_nr_ports(&one_port), 1);
+        let p0 = one_port.console.ports[0].as_ref().unwrap();
+        assert!(!p0.port_info().unwrap().console);
+        assert_eq!(p0.port_info().unwrap().name(), Some("ctrl"));
+
+        // Unused port IDs stay empty but still get queues; the defaults use the smaller control
+        // queue size: [p0_rx, p0_tx, ctrl_rx, ctrl_tx, p1_rx, p1_tx, p2_rx, p2_tx].
+        let sparse = VirtioConsoleModule::Multi {
+            device: multiport_device.clone(),
+            ports: vec![None, Some(port("console1", true)), None],
+        }
+        .create_console(ProtectionType::Unprotected)
+        .unwrap();
+        assert_eq!(
+            sparse.queue_max_sizes(),
+            &[
+                QUEUE_SIZE,
+                QUEUE_SIZE,
+                CONTROL_QUEUE_SIZE,
+                CONTROL_QUEUE_SIZE,
+                QUEUE_SIZE,
+                QUEUE_SIZE,
+                QUEUE_SIZE,
+                QUEUE_SIZE,
+            ]
+        );
+        assert_eq!(max_nr_ports(&sparse), 3);
+        assert!(sparse.console.ports[0].is_none());
+        assert!(sparse.console.ports[2].is_none());
+        let p1 = sparse.console.ports[1].as_ref().unwrap();
+        assert!(p1.port_info().unwrap().console);
+        assert_eq!(p1.port_info().unwrap().name(), Some("console1"));
+
+        // No ports, too many ports, and invalid max_queue_sizes are rejected.
+        let bad_modules = [
+            VirtioConsoleModule::Multi {
+                device: multiport_device.clone(),
+                ports: vec![],
+            },
+            VirtioConsoleModule::Multi {
+                device: multiport_device.clone(),
+                ports: vec![None; MAX_MULTIPORT_PORTS as usize + 1],
+            },
+            VirtioConsoleModule::Multi {
+                device: SerialParameters {
+                    max_queue_sizes: Some(vec![256, 256]),
+                    ..multiport_device.clone()
+                },
+                ports: vec![None],
+            },
+            VirtioConsoleModule::Multi {
+                device: SerialParameters {
+                    max_queue_sizes: Some(vec![3, 256, 32, 32]),
+                    ..multiport_device.clone()
+                },
+                ports: vec![None],
+            },
+        ];
+        for module in bad_modules {
+            assert!(module.create_console(ProtectionType::Unprotected).is_err());
+        }
+    }
+
+    #[test]
+    fn test_transmit_on_empty_port_id_is_discarded() {
+        use std::time::Duration;
+        use std::time::Instant;
+
+        use devices::SerialHardware;
+        use devices::SerialType;
+
+        // Port ID 1 has no port, but a driver can still put buffers on its transmitq (queue 5).
+        let mut console = VirtioConsoleModule::Multi {
+            device: SerialParameters {
+                hardware: SerialHardware::VirtioConsole,
+                multiport: true,
+                ..Default::default()
+            },
+            ports: vec![
+                Some(VirtioConsolePortParameters {
+                    type_: SerialType::Sink,
+                    ..Default::default()
+                }),
+                None,
+            ],
+        }
+        .create_console(ProtectionType::Unprotected)
+        .unwrap();
+
+        let mut txq = TestRxQueue::with_desc_flags(4096, 0);
+        txq.offer();
+        let TestRxQueue { guest, queue } = txq;
+        let kick = queue.event().try_clone().unwrap();
+        console
+            .activate(
+                guest.mem.clone(),
+                Interrupt::new_for_test(),
+                BTreeMap::from([(5, queue)]),
+            )
+            .unwrap();
+        kick.signal().unwrap();
+
+        // The buffer must come back as used so the driver does not wait on it forever.
+        let used_idx = || -> u16 {
+            guest
+                .mem
+                .read_obj_from_addr::<Le16>(GuestAddress(TestRxQueue::USED_ADDR + 2))
+                .unwrap()
+                .to_native()
+        };
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while used_idx() == 0 && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(used_idx(), 1);
+
+        console.reset().unwrap();
+    }
+
+    #[test]
+    fn test_multiport_snapshot_restore_validates_slots() {
+        use devices::SerialHardware;
+        use devices::SerialType;
+
+        let make_console = |slots: &[bool]| -> Console {
+            VirtioConsoleModule::Multi {
+                device: SerialParameters {
+                    hardware: SerialHardware::VirtioConsole,
+                    multiport: true,
+                    ..Default::default()
+                },
+                ports: slots
+                    .iter()
+                    .enumerate()
+                    .map(|(i, &present)| {
+                        present.then(|| VirtioConsolePortParameters {
+                            type_: SerialType::Sink,
+                            name: Some(format!("p{i}")),
+                            ..Default::default()
+                        })
+                    })
+                    .collect(),
+            }
+            .create_console(ProtectionType::Unprotected)
+            .unwrap()
+        };
+        let port_input =
+            |c: &Console, id: usize| c.console.ports[id].as_ref().unwrap().clone_input_buffer();
+        let port_buf = |c: &Console, id: usize| -> Vec<u8> {
+            port_input(c, id).lock().iter().copied().collect()
+        };
+
+        let mut src = make_console(&[false, true, false, true]);
+        port_input(&src, 1).lock().extend(b"port1");
+        port_input(&src, 3).lock().extend(b"port3");
+        let snap = src.virtio_snapshot().expect("failed to snapshot");
+
+        let mut dst = make_console(&[false, true, false, true]);
+        dst.virtio_restore(snap.clone()).unwrap();
+        assert_eq!(port_buf(&dst, 1), b"port1");
+        assert_eq!(port_buf(&dst, 3), b"port3");
+
+        // Mismatched slot occupancy or port count must fail without mutating existing buffers.
+        let mut shifted = make_console(&[true, false, true, false]);
+        port_input(&shifted, 0).lock().extend(b"keep");
+        assert!(shifted.virtio_restore(snap.clone()).is_err());
+        assert_eq!(port_buf(&shifted, 0), b"keep");
+        assert!(make_console(&[false, true, true])
+            .virtio_restore(snap)
+            .is_err());
+
+        // Legacy single-port snapshots serialized `ports` without `Option`; CBOR keeps them valid.
+        #[derive(serde::Serialize)]
+        struct LegacyConsoleSnapshot {
+            avail_features: u64,
+            ports: Vec<crate::port::ConsolePortSnapshot>,
+        }
+        let (_ctx, mut single) = create_device();
+        let legacy_snap = AnySnapshot::to_any(LegacyConsoleSnapshot {
+            avail_features: single.features(),
+            ports: vec![crate::port::ConsolePortSnapshot {
+                input_buffer: b"legacy".to_vec(),
+            }],
+        })
+        .unwrap();
+        single.virtio_restore(legacy_snap).unwrap();
+        assert_eq!(port_buf(&single, 0), b"legacy");
+    }
+
+    #[cfg(any(target_os = "android", target_os = "linux"))]
+    #[test]
+    fn test_console_port_keep_rds_omits_unused_fds() {
+        use base::AsRawDescriptor;
+        use devices::SerialType;
+
+        let dir = tempfile::tempdir().unwrap();
+        let out_path = dir.path().join("out.log");
+        let in_path = dir.path().join("in.log");
+        std::fs::File::create(&in_path).unwrap();
+
+        let evt = Event::new().unwrap();
+        let mut keep_rds = Vec::new();
+        let port = SerialParameters {
+            type_: SerialType::File,
+            path: Some(out_path),
+            input: Some(in_path),
+            ..Default::default()
+        }
+        .create_serial_device::<ConsolePort>(ProtectionType::Unprotected, &evt, &mut keep_rds)
+        .unwrap();
+
+        // Dropped `evt`/`sync` must not remain in `keep_rds`, and `in_avail_evt`/`in_space_evt`
+        // must not be created pre-fork.
+        let sentinels = [tempfile().unwrap(), tempfile().unwrap()];
+        let port_rds = port.keep_rds();
+        assert_eq!(port_rds, keep_rds);
+        for s in &sentinels {
+            assert!(!port_rds.contains(&s.as_raw_descriptor()));
+        }
+        for &fd in &port_rds {
+            // SAFETY: `fcntl(F_GETFD)` is safe on any integer fd and returns -1 for closed fds.
+            let flags = unsafe { libc::fcntl(fd, libc::F_GETFD) };
+            assert_ne!(flags, -1, "closed fd {fd}");
+        }
     }
 }

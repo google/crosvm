@@ -33,15 +33,18 @@ mod sys;
 ///
 /// It also sets the first `SerialHardware::Serial` to be the default console device if no other
 /// serial parameters exist with console=true and the first serial device has not already been
-/// configured explicitly.
+/// configured explicitly. When `has_stdin` is true (or another serial device already sets
+/// `stdin`), the default console is inserted with `stdin: false`.
 pub fn set_default_serial_parameters(
     serial_parameters: &mut BTreeMap<(SerialHardware, u8), SerialParameters>,
     is_vhost_user_console_enabled: bool,
+    has_stdin: bool,
 ) {
     // If no console device exists and the first serial port has not been specified,
-    // set the first serial port as a stdout+stdin console.
+    // set the first serial port as a stdout+stdin console (unless stdin is already claimed).
     let default_console = (SerialHardware::Serial, 1);
     if !serial_parameters.iter().any(|(_, p)| p.console) && !is_vhost_user_console_enabled {
+        let stdin_in_use = has_stdin || serial_parameters.values().any(|p| p.stdin);
         serial_parameters
             .entry(default_console)
             .or_insert(SerialParameters {
@@ -53,7 +56,7 @@ pub fn set_default_serial_parameters(
                 num: 1,
                 console: true,
                 earlycon: false,
-                stdin: true,
+                stdin: !stdin_in_use,
                 out_timestamp: false,
                 ..Default::default()
             });
@@ -210,8 +213,16 @@ pub fn get_serial_cmdline(
                     .map_err(GetSerialCmdlineError::KernelCmdline)?;
             }
             (SerialHardware::VirtioConsole, num) => {
+                // Each single-port virtio-console device creates one hvc, in `num` order. A
+                // multiport device creates none for its port 0.
+                let hvc = serial_parameters
+                    .iter()
+                    .filter(|((hw, n), p)| {
+                        *hw == SerialHardware::VirtioConsole && n < num && !p.multiport
+                    })
+                    .count();
                 cmdline
-                    .insert("console", &format!("hvc{}", num - 1))
+                    .insert("console", &format!("hvc{hvc}"))
                     .map_err(GetSerialCmdlineError::KernelCmdline)?;
             }
             (SerialHardware::Debugcon, _) => {}
@@ -258,7 +269,7 @@ mod tests {
         let evt1_3 = Event::new().unwrap();
         let evt2_4 = Event::new().unwrap();
 
-        set_default_serial_parameters(&mut serial_parameters, false);
+        set_default_serial_parameters(&mut serial_parameters, false, false);
         let serial_devices = add_serial_devices(
             ProtectionType::Unprotected,
             &io_bus,
@@ -298,7 +309,7 @@ mod tests {
             },
         );
 
-        set_default_serial_parameters(&mut serial_parameters, false);
+        set_default_serial_parameters(&mut serial_parameters, false, false);
         let serial_devices = add_serial_devices(
             ProtectionType::Unprotected,
             &io_bus,
@@ -315,6 +326,66 @@ mod tests {
 
         let cmdline_str = cmdline.as_str();
         assert!(cmdline_str.contains("console=hvc0"));
+    }
+
+    #[test]
+    fn get_serial_cmdline_virtio_console_skips_multiport_ports() {
+        let mut cmdline = Cmdline::new();
+        let mut serial_parameters = BTreeMap::new();
+        let io_bus = Bus::new(BusType::Io);
+        let evt1_3 = Event::new().unwrap();
+        let evt2_4 = Event::new().unwrap();
+
+        // A multiport device with a lower num does not create an hvc, so the single-port console
+        // at num=3 is the second hvc (after num=2), not hvc2.
+        serial_parameters.insert(
+            (SerialHardware::VirtioConsole, 1),
+            SerialParameters {
+                type_: SerialType::Sink,
+                hardware: SerialHardware::VirtioConsole,
+                num: 1,
+                multiport: true,
+                ..Default::default()
+            },
+        );
+        serial_parameters.insert(
+            (SerialHardware::VirtioConsole, 2),
+            SerialParameters {
+                type_: SerialType::Sink,
+                hardware: SerialHardware::VirtioConsole,
+                num: 2,
+                ..Default::default()
+            },
+        );
+        serial_parameters.insert(
+            (SerialHardware::VirtioConsole, 3),
+            SerialParameters {
+                type_: SerialType::Stdout,
+                hardware: SerialHardware::VirtioConsole,
+                num: 3,
+                console: true,
+                ..Default::default()
+            },
+        );
+
+        set_default_serial_parameters(&mut serial_parameters, false, false);
+        let serial_devices = add_serial_devices(
+            ProtectionType::Unprotected,
+            &io_bus,
+            (4, &evt1_3),
+            (3, &evt2_4),
+            &serial_parameters,
+            None,
+            #[cfg(feature = "swap")]
+            &mut None,
+        )
+        .unwrap();
+        get_serial_cmdline(&mut cmdline, &serial_parameters, "io", &serial_devices)
+            .expect("get_serial_cmdline failed");
+
+        let cmdline_str = cmdline.as_str();
+        assert!(cmdline_str.contains("console=hvc1"), "{cmdline_str}");
+        assert!(!cmdline_str.contains("console=hvc2"), "{cmdline_str}");
     }
 
     #[test]
@@ -350,7 +421,7 @@ mod tests {
             },
         );
 
-        set_default_serial_parameters(&mut serial_parameters, false);
+        set_default_serial_parameters(&mut serial_parameters, false, false);
         let serial_devices = add_serial_devices(
             ProtectionType::Unprotected,
             &io_bus,
@@ -391,7 +462,7 @@ mod tests {
             },
         );
 
-        set_default_serial_parameters(&mut serial_parameters, false);
+        set_default_serial_parameters(&mut serial_parameters, false, false);
         let serial_devices = add_serial_devices(
             ProtectionType::Unprotected,
             &io_bus,

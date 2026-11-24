@@ -32,6 +32,9 @@ use crate::port::MAX_INPUT_BUFFER_BYTES;
 use crate::Console;
 
 impl SerialDevice for Console {
+    const USES_INTERRUPT_EVT: bool = false;
+    const USES_SYNC: bool = false;
+
     fn new(
         protection_type: ProtectionType,
         _event: Event,
@@ -54,6 +57,9 @@ impl SerialDevice for Console {
 }
 
 impl SerialDevice for ConsoleDevice {
+    const USES_INTERRUPT_EVT: bool = false;
+    const USES_SYNC: bool = false;
+
     fn new(
         protection_type: ProtectionType,
         _event: Event,
@@ -73,6 +79,9 @@ impl SerialDevice for ConsoleDevice {
 }
 
 impl SerialDevice for ConsolePort {
+    const USES_INTERRUPT_EVT: bool = false;
+    const USES_SYNC: bool = false;
+
     fn new(
         _protection_type: ProtectionType,
         _event: Event,

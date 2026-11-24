@@ -7,6 +7,7 @@ use std::arch::x86_64::__cpuid;
 #[cfg(target_arch = "x86_64")]
 use std::arch::x86_64::__cpuid_count;
 use std::collections::BTreeMap;
+use std::collections::BTreeSet;
 use std::path::PathBuf;
 use std::str::FromStr;
 
@@ -32,6 +33,8 @@ use cros_async::ExecutorKind;
 use device_virtio_snd::vhost_user::sys::windows::SndSplitConfig;
 use devices::serial_device::SerialHardware;
 use devices::serial_device::SerialParameters;
+use devices::serial_device::SerialType;
+use devices::serial_device::VirtioConsolePortParameters;
 #[cfg(any(feature = "video-decoder", feature = "video-encoder"))]
 use devices::virtio::device_constants::video::VideoDeviceConfig;
 #[cfg(feature = "gpu")]
@@ -378,6 +381,54 @@ pub fn validate_serial_parameters(params: &SerialParameters) -> Result<(), Strin
         ));
     }
 
+    if params.multiport && params.hardware != SerialHardware::VirtioConsole {
+        return Err(invalid_value_err(
+            "multiport=true",
+            "multiport is only supported for virtio-console hardware type",
+        ));
+    }
+
+    if let Some(max_ports) = params.max_ports {
+        if !params.multiport {
+            return Err(invalid_value_err(
+                max_ports.to_string(),
+                "max-ports requires multiport",
+            ));
+        }
+        if !(1..=device_virtio_console::MAX_MULTIPORT_PORTS).contains(&max_ports) {
+            return Err(invalid_value_err(
+                max_ports.to_string(),
+                format!(
+                    "max-ports must be between 1 and {}",
+                    device_virtio_console::MAX_MULTIPORT_PORTS
+                ),
+            ));
+        }
+    }
+
+    // A multiport `--serial` only describes the device. Its ports are set with
+    // `--virtio-console-port`.
+    #[cfg(unix)]
+    let input_unix_stream = params.input_unix_stream;
+    #[cfg(not(unix))]
+    let input_unix_stream = false;
+    if params.multiport
+        && (params.type_ != SerialType::default()
+            || params.path.is_some()
+            || params.input.is_some()
+            || input_unix_stream
+            || params.name.is_some()
+            || params.console
+            || params.stdin
+            || params.out_timestamp)
+    {
+        return Err(invalid_value_err(
+            "multiport=true",
+            "type, path, input, input-unix-stream, name, console, stdin and out-timestamp \
+             belong on --virtio-console-port, not on a multiport virtio-console",
+        ));
+    }
+
     if let Some(sizes) = &params.max_queue_sizes {
         if params.hardware != SerialHardware::VirtioConsole {
             return Err(invalid_value_err(
@@ -385,7 +436,9 @@ pub fn validate_serial_parameters(params: &SerialParameters) -> Result<(), Strin
                 "max-queue-sizes is only supported for virtio-console hardware type",
             ));
         }
-        if sizes.len() != 2 || !sizes.iter().all(|s| s.is_power_of_two()) {
+        // A multiport device has 2 * max-ports + 2 queues, which is checked once its ports are
+        // known.
+        if (!params.multiport && sizes.len() != 2) || !sizes.iter().all(|s| s.is_power_of_two()) {
             return Err(invalid_value_err(
                 format!("{sizes:?}"),
                 "max-queue-sizes must have 2 power-of-two entries",
@@ -402,6 +455,124 @@ pub fn parse_serial_options(s: &str) -> Result<SerialParameters, String> {
     validate_serial_parameters(&params)?;
 
     Ok(params)
+}
+
+pub fn parse_virtio_console_port_options(s: &str) -> Result<VirtioConsolePortParameters, String> {
+    let port: VirtioConsolePortParameters = from_key_values(s)?;
+    if port.stdin && port.input.is_some() {
+        return Err("Cannot specify both stdin and input options".to_string());
+    }
+    Ok(port)
+}
+
+/// Places each `--virtio-console-port` on its multiport virtio-console device.
+///
+/// Returns the port slots of each multiport device, keyed by its `num` and indexed by port ID.
+/// Each device gets `max-ports` slots, or just enough for its ports if `max-ports` is not set.
+pub fn assign_virtio_console_ports(
+    serial_parameters: &BTreeMap<(SerialHardware, u8), SerialParameters>,
+    ports: &[VirtioConsolePortParameters],
+) -> Result<BTreeMap<u8, Vec<Option<VirtioConsolePortParameters>>>, String> {
+    // The guest cannot tell ports with the same name apart.
+    let mut names = BTreeSet::new();
+    for name in ports.iter().filter_map(|p| p.name.as_deref()) {
+        if !names.insert(name) {
+            return Err(format!("duplicate virtio-console port name {name}"));
+        }
+    }
+
+    let stdin_readers = serial_parameters.values().filter(|p| p.stdin).count()
+        + ports.iter().filter(|p| p.stdin).count();
+    if stdin_readers > 1 {
+        return Err("only one serial device or virtio-console port can use stdin".to_string());
+    }
+
+    let devices: BTreeMap<u8, &SerialParameters> = serial_parameters
+        .iter()
+        .filter(|((hardware, _), p)| *hardware == SerialHardware::VirtioConsole && p.multiport)
+        .map(|((_, num), p)| (*num, p))
+        .collect();
+    let mut ports_by_device: BTreeMap<u8, Vec<&VirtioConsolePortParameters>> =
+        devices.keys().map(|num| (*num, Vec::new())).collect();
+    for port in ports {
+        let num = match (port.device_num, devices.keys().next()) {
+            (Some(num), _) => num,
+            (None, Some(&num)) if devices.len() == 1 => num,
+            (None, _) => {
+                return Err(format!(
+                    "--virtio-console-port needs device-num when there are {} multiport \
+                     virtio-console devices",
+                    devices.len()
+                ))
+            }
+        };
+        ports_by_device
+            .get_mut(&num)
+            .ok_or_else(|| {
+                format!("--virtio-console-port device-num={num} is not a multiport virtio-console")
+            })?
+            .push(port);
+    }
+
+    let mut slots_by_device = BTreeMap::new();
+    for (num, ports) in ports_by_device {
+        let device = devices[&num];
+        let max_ports = match device.max_ports {
+            Some(max_ports) => max_ports as usize,
+            None => ports
+                .iter()
+                .filter_map(|p| p.id)
+                .map(|id| (id as usize).saturating_add(1))
+                .chain([ports.len()])
+                .max()
+                .unwrap_or_default(),
+        };
+        if max_ports == 0 {
+            return Err(format!(
+                "multiport virtio-console num={num} needs max-ports or a --virtio-console-port"
+            ));
+        }
+        if max_ports > device_virtio_console::MAX_MULTIPORT_PORTS as usize {
+            return Err(format!(
+                "multiport virtio-console num={num} has more than {} ports",
+                device_virtio_console::MAX_MULTIPORT_PORTS
+            ));
+        }
+
+        // Ports with an explicit id take their slot first; the rest fill the lowest free ids in
+        // command line order.
+        let mut slots = vec![None; max_ports];
+        for port in ports.iter().filter(|p| p.id.is_some()) {
+            let id = port.id.unwrap_or_default() as usize;
+            let slot = slots.get_mut(id).ok_or_else(|| {
+                format!("virtio-console port id={id} is not less than max-ports={max_ports}")
+            })?;
+            if slot.is_some() {
+                return Err(format!(
+                    "multiport virtio-console num={num} has more than one port with id={id}"
+                ));
+            }
+            *slot = Some((*port).clone());
+        }
+        for port in ports.iter().filter(|p| p.id.is_none()) {
+            let slot = slots.iter_mut().find(|slot| slot.is_none()).ok_or_else(|| {
+                format!("multiport virtio-console num={num} has more ports than max-ports={max_ports}")
+            })?;
+            *slot = Some((*port).clone());
+        }
+
+        if let Some(sizes) = &device.max_queue_sizes {
+            if sizes.len() != 2 * max_ports + 2 {
+                return Err(format!(
+                    "max-queue-sizes of multiport virtio-console num={num} must have {} entries \
+                     (2 * max-ports + 2)",
+                    2 * max_ports + 2
+                ));
+            }
+        }
+        slots_by_device.insert(num, slots);
+    }
+    Ok(slots_by_device)
 }
 
 pub fn parse_bus_id_addr(v: &str) -> Result<(u8, u8, u16, u16), String> {
@@ -1194,11 +1365,20 @@ pub fn validate_config(cfg: &mut Config) -> std::result::Result<(), String> {
         return Err("'swap' and 'disable-sandbox' are mutually exclusive".to_string());
     }
 
+    let multiport_uses_stdin = cfg.virtio_device_modules.iter().any(|module| {
+        matches!(
+            module,
+            AnyVirtioDeviceModule::Console(
+                device_virtio_console::VirtioConsoleModule::Multi { ports, .. }
+            ) if ports.iter().flatten().any(|p| p.stdin)
+        )
+    });
     set_default_serial_parameters(
         &mut cfg.serial_parameters,
         cfg.vhost_user
             .iter()
             .any(|opt| opt.type_ == DeviceType::Console),
+        multiport_uses_stdin,
     );
 
     for mapping in cfg
@@ -1648,6 +1828,309 @@ mod tests {
     fn parse_serial_pci_address_failed_for_debugcon() {
         parse_serial_options("type=syslog,hardware=debugcon,pci-address=00:0e.0")
             .expect_err("expected pci-address error for debugcon hardware");
+    }
+
+    #[test]
+    fn parse_serial_multiport_validation() {
+        let parsed = parse_serial_options(
+            "hardware=virtio-console,multiport,max-ports=2,max-queue-sizes=[128,256,16,16,64,64]",
+        )
+        .expect("parse should have succeeded");
+        assert!(parsed.multiport);
+        assert_eq!(parsed.max_ports, Some(2));
+        assert_eq!(parsed.max_queue_sizes, Some(vec![128, 256, 16, 16, 64, 64]));
+
+        parse_serial_options("type=sink,hardware=serial,multiport=true")
+            .expect_err("expected multiport error for serial hardware");
+        parse_serial_options("type=sink,hardware=debugcon,multiport=true")
+            .expect_err("expected multiport error for debugcon hardware");
+        parse_serial_options("hardware=virtio-console,max-ports=2")
+            .expect_err("expected max-ports error without multiport");
+        parse_serial_options("hardware=virtio-console,multiport,max-ports=0")
+            .expect_err("expected max-ports error for 0");
+        parse_serial_options(&format!(
+            "hardware=virtio-console,multiport,max-ports={}",
+            device_virtio_console::MAX_MULTIPORT_PORTS + 1
+        ))
+        .expect_err("expected max-ports error above the limit");
+        parse_serial_options("hardware=virtio-console,multiport,max-queue-sizes=[3,256,16,16]")
+            .expect_err("expected max-queue-sizes power-of-two error");
+        // Port options belong on --virtio-console-port.
+        for port_option in [
+            "type=stdout",
+            "path=/some/path",
+            "input=/some/input",
+            "name=port0",
+            "console",
+            "stdin",
+        ] {
+            parse_serial_options(&format!("hardware=virtio-console,multiport,{port_option}"))
+                .expect_err(port_option);
+        }
+    }
+
+    #[test]
+    fn parse_virtio_console_port() {
+        let port = parse_virtio_console_port_options(
+            "type=file,path=/out,input=/in,name=port0,console,device-num=2,id=3",
+        )
+        .expect("parse should have succeeded");
+        assert_eq!(port.type_, SerialType::File);
+        assert_eq!(port.name.as_deref(), Some("port0"));
+        assert!(port.console);
+        assert_eq!(port.device_num, Some(2));
+        assert_eq!(port.id, Some(3));
+
+        assert!(
+            parse_virtio_console_port_options("type=stdout,stdin")
+                .unwrap()
+                .stdin
+        );
+        parse_virtio_console_port_options("type=stdout,stdin,input=/in")
+            .expect_err("expected stdin and input error");
+
+        // Device options are not port options.
+        for option in ["num=2", "multiport", "max-ports=2", "pci-address=00:0e.0"] {
+            parse_virtio_console_port_options(&format!("type=sink,{option}")).expect_err(option);
+        }
+    }
+
+    fn console_modules(config: &Config) -> Vec<&device_virtio_console::VirtioConsoleModule> {
+        config
+            .virtio_device_modules
+            .iter()
+            .filter_map(|module| match module {
+                AnyVirtioDeviceModule::Console(console_module) => Some(console_module),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn port_names(ports: &[Option<VirtioConsolePortParameters>]) -> Vec<Option<&str>> {
+        ports
+            .iter()
+            .map(|port| port.as_ref().and_then(|port| port.name.as_deref()))
+            .collect()
+    }
+
+    #[test]
+    fn serial_multiport_devices_keep_num_order_and_port_ids() {
+        let config = config_from_args(&[
+            "--serial",
+            "hardware=virtio-console,num=3,multiport,max-ports=4",
+            "--serial",
+            "type=sink,hardware=virtio-console,num=1,name=standalone",
+            "--serial",
+            "hardware=virtio-console,num=2,multiport,pci-address=00:0e.0",
+            "--virtio-console-port",
+            "type=sink,name=c,device-num=3,id=2",
+            "--virtio-console-port",
+            "type=sink,name=a,device-num=2",
+            "--virtio-console-port",
+            "type=sink,name=d,device-num=3",
+            "--virtio-console-port",
+            "type=sink,name=b,device-num=2,console",
+            "/dev/null",
+        ]);
+
+        let modules = console_modules(&config);
+        assert_eq!(modules.len(), 3);
+        match modules[0] {
+            device_virtio_console::VirtioConsoleModule::Single(p) => {
+                assert_eq!(p.name.as_deref(), Some("standalone"));
+            }
+            _ => panic!("num=1 should be a single-port console"),
+        }
+        match modules[1] {
+            device_virtio_console::VirtioConsoleModule::Multi { device, ports } => {
+                assert_eq!(device.num, 2);
+                assert!(device.pci_address.is_some());
+                // max-ports defaults to the number of ports.
+                assert_eq!(port_names(ports), vec![Some("a"), Some("b")]);
+                assert!(ports[1].as_ref().unwrap().console);
+            }
+            _ => panic!("num=2 should be a multiport console"),
+        }
+        match modules[2] {
+            device_virtio_console::VirtioConsoleModule::Multi { device, ports } => {
+                assert_eq!(device.num, 3);
+                // id=2 is taken first, then the lowest free id; the other ids stay empty.
+                assert_eq!(port_names(ports), vec![Some("d"), None, Some("c"), None]);
+            }
+            _ => panic!("num=3 should be a multiport console"),
+        }
+    }
+
+    #[test]
+    fn serial_multiport_device_without_ports() {
+        let config = config_from_args(&[
+            "--serial",
+            "hardware=virtio-console,num=2,multiport,max-ports=2",
+            "/dev/null",
+        ]);
+        match console_modules(&config)[..] {
+            [device_virtio_console::VirtioConsoleModule::Multi { ports, .. }] => {
+                assert_eq!(port_names(ports), vec![None, None]);
+            }
+            _ => panic!("expected one multiport console"),
+        }
+    }
+
+    #[test]
+    fn serial_multiport_port_assignment_errors() {
+        let try_config = |args: &[&str]| {
+            let mut args = args.to_vec();
+            args.push("/dev/null");
+            TryInto::<Config>::try_into(
+                crate::crosvm::cmdline::RunCommand::from_args(&[], &args).unwrap(),
+            )
+        };
+        let cases: &[(&[&str], &str)] = &[
+            (
+                &["--serial", "hardware=virtio-console,num=2,multiport"],
+                "needs max-ports",
+            ),
+            (&["--virtio-console-port", "type=sink"], "needs device-num"),
+            (
+                &[
+                    "--serial",
+                    "hardware=virtio-console,num=2,multiport,max-ports=1",
+                    "--serial",
+                    "type=sink,hardware=virtio-console,num=3",
+                    "--virtio-console-port",
+                    "type=sink,device-num=3",
+                ],
+                "device-num=3 is not a multiport",
+            ),
+            (
+                &[
+                    "--serial",
+                    "hardware=virtio-console,num=2,multiport,max-ports=1",
+                    "--serial",
+                    "hardware=virtio-console,num=3,multiport,max-ports=1",
+                    "--virtio-console-port",
+                    "type=sink",
+                ],
+                "needs device-num",
+            ),
+            (
+                &[
+                    "--serial",
+                    "hardware=virtio-console,num=2,multiport,max-ports=2",
+                    "--virtio-console-port",
+                    "type=sink,id=2",
+                ],
+                "is not less than max-ports",
+            ),
+            (
+                &[
+                    "--serial",
+                    "hardware=virtio-console,num=2,multiport",
+                    "--virtio-console-port",
+                    "type=sink,id=0",
+                    "--virtio-console-port",
+                    "type=sink,id=0",
+                ],
+                "more than one port with id=0",
+            ),
+            (
+                &[
+                    "--serial",
+                    "hardware=virtio-console,num=2,multiport,max-ports=1",
+                    "--virtio-console-port",
+                    "type=sink",
+                    "--virtio-console-port",
+                    "type=sink",
+                ],
+                "more ports than max-ports",
+            ),
+            (
+                &[
+                    "--serial",
+                    "hardware=virtio-console,num=2,multiport,max-ports=2,max-queue-sizes=[256,256,32,32]",
+                ],
+                "must have 6 entries",
+            ),
+            (
+                &[
+                    "--serial",
+                    "hardware=virtio-console,num=2,multiport",
+                    "--virtio-console-port",
+                    "type=sink,stdin",
+                    "--virtio-console-port",
+                    "type=sink,stdin",
+                ],
+                "can use stdin",
+            ),
+            (
+                &[
+                    "--serial",
+                    "type=stdout,hardware=serial,num=1,console,stdin",
+                    "--serial",
+                    "hardware=virtio-console,num=2,multiport",
+                    "--virtio-console-port",
+                    "type=sink,stdin",
+                ],
+                "can use stdin",
+            ),
+            (
+                &[
+                    "--serial",
+                    "hardware=virtio-console,num=2,multiport",
+                    "--virtio-console-port",
+                    "type=sink,id=4294967295",
+                ],
+                "has more than",
+            ),
+            (
+                &[
+                    "--serial",
+                    "hardware=virtio-console,num=2,multiport",
+                    "--virtio-console-port",
+                    "type=sink,name=dup",
+                    "--virtio-console-port",
+                    "type=sink,name=dup",
+                ],
+                "duplicate virtio-console port name dup",
+            ),
+        ];
+        for (args, expected) in cases {
+            match try_config(args) {
+                Ok(_) => panic!("{args:?} should fail with {expected:?}"),
+                Err(e) => assert!(e.contains(expected), "{args:?}: {e}"),
+            }
+        }
+
+        // Only port names reach the guest, so a single-port console may reuse one.
+        assert!(try_config(&[
+            "--serial",
+            "type=sink,hardware=virtio-console,num=1,name=same",
+            "--serial",
+            "hardware=virtio-console,num=2,multiport",
+            "--virtio-console-port",
+            "type=sink,name=same",
+        ])
+        .is_ok());
+    }
+
+    #[test]
+    fn serial_multiport_stdin_disables_default_com1_stdin() {
+        let com1_stdin = |port_arg: &str| {
+            let cfg = config_from_args(&[
+                "--serial",
+                "hardware=virtio-console,multiport",
+                "--virtio-console-port",
+                port_arg,
+                "/dev/null",
+            ]);
+            let com1 = &cfg.serial_parameters[&(SerialHardware::Serial, 1)];
+            assert_eq!(com1.type_, SerialType::Stdout);
+            assert!(com1.console);
+            com1.stdin
+        };
+        assert!(!com1_stdin("type=stdout,stdin"));
+        assert!(!com1_stdin("type=stdout,console,stdin"));
+        assert!(com1_stdin("type=stdout"));
     }
 
     #[test]

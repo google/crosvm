@@ -67,6 +67,7 @@ use devices::PflashParameters;
 use devices::SerialHardware;
 use devices::SerialParameters;
 use devices::StubPciParameters;
+use devices::VirtioConsolePortParameters;
 #[cfg(target_arch = "x86_64")]
 use hypervisor::CpuHybridType;
 use hypervisor::ProtectionType;
@@ -96,6 +97,7 @@ use crate::crosvm::config::parse_mmio_address_range;
 use crate::crosvm::config::parse_pflash_parameters;
 use crate::crosvm::config::parse_serial_options;
 use crate::crosvm::config::parse_touch_device_option;
+use crate::crosvm::config::parse_virtio_console_port_options;
 use crate::crosvm::config::BatteryConfig;
 use crate::crosvm::config::CpuOptions;
 use crate::crosvm::config::DtboOption;
@@ -1876,6 +1878,16 @@ pub struct RunCommand {
     ///     pci-address - Preferred PCI address, e.g. "00:01.0".
     ///     max-queue-sizes=[uint,uint] - Max size of each virtio
     ///        queue. Only applicable when hardware=virtio-console.
+    ///        A multiport device takes 2 * max-ports + 2 sizes.
+    ///     multiport - Make this a multiport virtio-console device
+    ///        (VIRTIO_CONSOLE_F_MULTIPORT) whose ports are set with
+    ///        --virtio-console-port. Only applicable when
+    ///        hardware=virtio-console, and cannot be combined with
+    ///        port options such as type, path, input, name, console
+    ///        or stdin.
+    ///     max-ports=NUM - Number of port IDs of a multiport device,
+    ///        from 1 to 16. Defaults to the number of ports given
+    ///        for the device.
     pub serial: Vec<SerialParameters>,
 
     #[cfg(windows)]
@@ -2264,6 +2276,37 @@ pub struct RunCommand {
     /// with the driver in upstream linux
     pub virt_cpufreq_upstream: Option<bool>,
 
+    #[argh(
+        option,
+        arg_name = "type=TYPE,[path=PATH,input=PATH,name=NAME,console,stdin,device-num=NUM,id=ID]",
+        from_str_fn(parse_virtio_console_port_options)
+    )]
+    /// comma separated key=value pairs for setting up a port of a
+    /// multiport virtio-console device, which is set with
+    /// --serial hardware=virtio-console,multiport. Can be given more
+    /// than once.
+    /// Possible key values:
+    ///     type=(stdout,syslog,sink,file) - Where to route the port.
+    ///        Takes the same platform-specific types as --serial.
+    ///     path=PATH - The path to the file to write to when
+    ///        type=file
+    ///     input=PATH - The path to the file to read from
+    ///     input-unix-stream - (Unix-only) Whether to use the given
+    ///        Unix stream socket for input as well as output.
+    ///        Only valid when type=unix-stream.
+    ///     name=NAME - Port name, shown to the guest in
+    ///        /sys/class/virtio-ports/*/name. Must be unique among
+    ///        --virtio-console-port entries.
+    ///     console - Make this a console port. crosvm does not add a
+    ///        console= kernel parameter for it.
+    ///     stdin - Direct standard input to this port. Can only be
+    ///        given once across --serial and --virtio-console-port.
+    ///     device-num=NUM - num of the multiport --serial device.
+    ///        Optional when there is exactly one.
+    ///     id=ID - Port ID within the device, less than max-ports.
+    ///        Defaults to the lowest free ID.
+    pub virtio_console_port: Vec<VirtioConsolePortParameters>,
+
     #[cfg(feature = "audio")]
     #[argh(
         option,
@@ -2560,11 +2603,28 @@ impl TryFrom<RunCommand> for super::config::Config {
 
             cfg.serial_parameters.insert(key, serial_params);
         }
+        for port in &cmd.virtio_console_port {
+            super::sys::config::check_serial_params(&port.to_serial_parameters())?;
+        }
+        let mut console_ports = super::config::assign_virtio_console_ports(
+            &cfg.serial_parameters,
+            &cmd.virtio_console_port,
+        )?;
         cfg.virtio_device_modules.extend(
             cfg.serial_parameters
                 .iter()
                 .filter(|((k, _), _)| *k == SerialHardware::VirtioConsole)
-                .map(|(_, v)| device_virtio_console::VirtioConsoleModule(v.clone()).into()),
+                .map(|((_, num), v)| {
+                    if v.multiport {
+                        device_virtio_console::VirtioConsoleModule::Multi {
+                            device: v.clone(),
+                            ports: console_ports.remove(num).unwrap_or_default(),
+                        }
+                    } else {
+                        device_virtio_console::VirtioConsoleModule::Single(v.clone())
+                    }
+                    .into()
+                }),
         );
 
         if !(cmd.root.is_none()

@@ -33,6 +33,10 @@ fn parse_vu_serial_options(s: &str) -> Result<VhostUserParams<SerialParameters>,
     let params = VhostUserParams::<SerialParameters>::from_arg_value(s)?;
 
     validate_serial_parameters(&params.device)?;
+    // Each `--serial` here becomes its own single-port vhost-user console backend.
+    if params.device.multiport {
+        return Err("multiport is not supported by `crosvm devices --serial`".to_string());
+    }
 
     Ok(params)
 }
@@ -135,4 +139,17 @@ pub struct DevicesCommand {
 pub enum Commands {
     #[cfg(any(target_os = "android", target_os = "linux"))]
     Devices(DevicesCommand),
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_vu_serial_options_rejects_multiport() {
+        parse_vu_serial_options("vhost=vhost_sock,type=sink,hardware=virtio-console")
+            .expect("single-port console should parse");
+        parse_vu_serial_options("vhost=vhost_sock,type=sink,hardware=virtio-console,multiport")
+            .expect_err("multiport should be rejected");
+    }
 }

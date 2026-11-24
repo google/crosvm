@@ -39,6 +39,16 @@ impl ConsolePortInfo {
     }
 }
 
+struct InputEvents {
+    // `avail` will be signaled by the input thread to notify the worker when new input is
+    // available in `input_buffer`.
+    avail: Event,
+
+    // `space` will be signaled by the worker to wake the input thread when `input_buffer` drains
+    // below `MAX_INPUT_BUFFER_BYTES`.
+    space: Event,
+}
+
 pub struct ConsolePort {
     pub(crate) input: Option<InStreamType>,
     pub(crate) output: Option<Box<dyn std::io::Write + Send>>,
@@ -48,13 +58,9 @@ pub struct ConsolePort {
     // input_buffer is shared with the input_thread while it is running.
     input_buffer: Arc<Mutex<VecDeque<u8>>>,
 
-    // `in_avail_evt` will be signaled by the input thread to notify the worker when new input is
-    // available in `input_buffer`.
-    in_avail_evt: Event,
-
-    // `in_space_evt` will be signaled by the worker to wake the input thread when `input_buffer`
-    // drains below `MAX_INPUT_BUFFER_BYTES`.
-    in_space_evt: Event,
+    // Lazily created after sandboxing (when starting the input thread or worker) so per-port
+    // eventfds do not consume Minijail preserved-FD slots.
+    input_events: Option<InputEvents>,
 
     // Set around `stop_input_thread()` in `snapshot()` so the Linux input thread only lifts
     // `MAX_INPUT_BUFFER_BYTES` and drains on `kill_evt` for snapshots, not teardown or restore.
@@ -75,34 +81,41 @@ impl ConsolePort {
         input: Option<InStreamType>,
         output: Option<Box<dyn std::io::Write + Send>>,
         info: Option<ConsolePortInfo>,
-        mut keep_rds: Vec<RawDescriptor>,
+        keep_rds: Vec<RawDescriptor>,
     ) -> Self {
         let input_buffer = Arc::new(Mutex::new(VecDeque::new()));
-        let in_avail_evt = Event::new().expect("Event::new() failed");
-        let in_space_evt = Event::new().expect("Event::new() failed");
-        keep_rds.push(in_avail_evt.as_raw_descriptor());
-        keep_rds.push(in_space_evt.as_raw_descriptor());
         ConsolePort {
             input,
             output,
             info,
             input_buffer,
-            in_avail_evt,
-            in_space_evt,
+            input_events: None,
             drain_on_kill: Arc::new(AtomicBool::new(false)),
             input_thread: None,
             keep_descriptors: keep_rds.iter().map(|rd| Descriptor(*rd)).collect(),
         }
     }
 
-    pub fn clone_in_avail_evt(&self) -> anyhow::Result<Event> {
-        self.in_avail_evt
+    fn ensure_input_events(&mut self) -> anyhow::Result<&InputEvents> {
+        if self.input_events.is_none() {
+            self.input_events = Some(InputEvents {
+                avail: Event::new().context("Event::new() failed")?,
+                space: Event::new().context("Event::new() failed")?,
+            });
+        }
+        Ok(self.input_events.as_ref().unwrap())
+    }
+
+    pub fn clone_in_avail_evt(&mut self) -> anyhow::Result<Event> {
+        self.ensure_input_events()?
+            .avail
             .try_clone()
             .context("clone_in_avail_evt failed")
     }
 
-    pub fn clone_in_space_evt(&self) -> anyhow::Result<Event> {
-        self.in_space_evt
+    pub fn clone_in_space_evt(&mut self) -> anyhow::Result<Event> {
+        self.ensure_input_events()?
+            .space
             .try_clone()
             .context("clone_in_space_evt failed")
     }

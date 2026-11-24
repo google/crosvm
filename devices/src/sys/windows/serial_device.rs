@@ -24,6 +24,11 @@ pub const SYSTEM_SERIAL_TYPE_NAME: &str = "NamedPipe";
 /// Abstraction over serial-like devices that can be created given an event and optional input and
 /// output streams.
 pub trait SerialDevice {
+    /// Whether this device keeps `interrupt_evt` open and needs its descriptor preserved.
+    const USES_INTERRUPT_EVT: bool = true;
+    /// Whether this device uses `sync` and needs a cloned file descriptor preserved.
+    const USES_SYNC: bool = true;
+
     fn new(
         protection_type: ProtectionType,
         interrupt_evt: Event,

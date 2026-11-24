@@ -182,6 +182,49 @@ pub struct SerialParameters {
     pub debugcon_port: u16,
     pub pci_address: Option<PciAddress>,
     pub max_queue_sizes: Option<Vec<u16>>,
+    pub multiport: bool,
+    pub max_ports: Option<u32>,
+}
+
+/// Parameters of one port on a multiport virtio-console device, set with `--virtio-console-port`.
+///
+/// The device itself is a `SerialParameters` with `hardware=virtio-console,multiport`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, FromKeyValues)]
+#[serde(deny_unknown_fields, rename_all = "kebab-case", default)]
+pub struct VirtioConsolePortParameters {
+    #[serde(rename = "type")]
+    pub type_: SerialType,
+    pub path: Option<PathBuf>,
+    pub input: Option<PathBuf>,
+    /// Use the given `UnixStream` as input as well as output.
+    /// This flag can be used only when `type_` is `UnixStream`.
+    #[cfg(unix)]
+    pub input_unix_stream: bool,
+    pub name: Option<String>,
+    pub console: bool,
+    pub stdin: bool,
+    /// `num` of the multiport virtio-console `--serial` device this port belongs to.
+    pub device_num: Option<u8>,
+    /// Port ID within the device.
+    pub id: Option<u32>,
+}
+
+impl VirtioConsolePortParameters {
+    /// Returns the `SerialParameters` used to open this port's input and output.
+    pub fn to_serial_parameters(&self) -> SerialParameters {
+        SerialParameters {
+            type_: self.type_.clone(),
+            hardware: SerialHardware::VirtioConsole,
+            name: self.name.clone(),
+            path: self.path.clone(),
+            input: self.input.clone(),
+            #[cfg(unix)]
+            input_unix_stream: self.input_unix_stream,
+            console: self.console,
+            stdin: self.stdin,
+            ..Default::default()
+        }
+    }
 }
 
 /// Temporary structure containing the parameters of a serial port for easy passing to
@@ -211,7 +254,7 @@ impl SerialParameters {
     /// # Arguments
     /// * `evt` - event used for interrupt events
     /// * `keep_rds` - Vector of FDs required by this device if it were sandboxed in a child
-    ///   process. `evt` will always be added to this vector by this function.
+    ///   process. `evt` is added to this vector when `T::USES_INTERRUPT_EVT` is true.
     pub fn create_serial_device<T: SerialDevice>(
         &self,
         protection_type: ProtectionType,
@@ -219,7 +262,9 @@ impl SerialParameters {
         keep_rds: &mut Vec<RawDescriptor>,
     ) -> std::result::Result<T, Error> {
         let evt = evt.try_clone().map_err(Error::CloneEvent)?;
-        keep_rds.push(evt.as_raw_descriptor());
+        if T::USES_INTERRUPT_EVT {
+            keep_rds.push(evt.as_raw_descriptor());
+        }
         cros_tracing::push_descriptors!(keep_rds);
         metrics::push_descriptors(keep_rds);
 
@@ -275,12 +320,16 @@ impl SerialParameters {
                     let file =
                         open_file_or_duplicate(path, OpenOptions::new().append(true).create(true))
                             .map_err(|e| Error::FileCreate(e.into(), path.clone()))?;
-                    let sync = file.try_clone().map_err(Error::FileClone)?;
-
                     keep_rds.push(file.as_raw_descriptor());
-                    keep_rds.push(sync.as_raw_descriptor());
+                    let sync = if T::USES_SYNC {
+                        let sync = file.try_clone().map_err(Error::FileClone)?;
+                        keep_rds.push(sync.as_raw_descriptor());
+                        Some(Box::new(sync) as Box<dyn FileSync + Send>)
+                    } else {
+                        None
+                    };
 
-                    (Some(Box::new(file)), Some(Box::new(sync)))
+                    (Some(Box::new(file)), sync)
                 }
                 None => return Err(Error::PathRequired),
             },
@@ -345,6 +394,8 @@ mod tests {
                 debugcon_port: 0x402,
                 pci_address: None,
                 max_queue_sizes: None,
+                multiport: false,
+                max_ports: None,
             }
         );
 
@@ -456,14 +507,24 @@ mod tests {
         let params = from_serial_arg("debugcon_port=1026").unwrap();
         assert_eq!(params.debugcon_port, 1026);
 
+        // multiport parameter
+        let params = from_serial_arg("multiport").unwrap();
+        assert!(params.multiport);
+        let params = from_serial_arg("multiport=true").unwrap();
+        assert!(params.multiport);
+        let params = from_serial_arg("multiport=false").unwrap();
+        assert!(!params.multiport);
+        let params = from_serial_arg("multiport=foobar");
+        assert!(params.is_err());
+
         // all together
-        let params = from_serial_arg("type=stdout,path=/some/path,hardware=virtio-console,num=5,earlycon,console,stdin,input=/some/input,out_timestamp,debugcon_port=12,pci-address=00:0e.0,max-queue-sizes=[1,2]").unwrap();
+        let params = from_serial_arg("type=stdout,path=/some/path,hardware=virtio-console,num=5,earlycon,console,stdin,input=/some/input,out_timestamp,debugcon_port=12,pci-address=00:0e.0,max-queue-sizes=[1,2],multiport=true,max-ports=4,name=port0").unwrap();
         assert_eq!(
             params,
             SerialParameters {
                 type_: SerialType::Stdout,
                 hardware: SerialHardware::VirtioConsole,
-                name: None,
+                name: Some("port0".to_string()),
                 path: Some("/some/path".into()),
                 input: Some("/some/input".into()),
                 #[cfg(unix)]
@@ -480,6 +541,8 @@ mod tests {
                     func: 0
                 }),
                 max_queue_sizes: Some(vec![1, 2]),
+                multiport: true,
+                max_ports: Some(4),
             }
         );
 
