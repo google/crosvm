@@ -38,6 +38,7 @@ pub struct WorkerPort {
     info: Option<ConsolePortInfo>,
 
     in_avail_evt: Event,
+    in_space_evt: Event,
     input_buffer: Arc<Mutex<VecDeque<u8>>>,
     output: Box<dyn std::io::Write + Send>,
 }
@@ -45,6 +46,7 @@ pub struct WorkerPort {
 impl WorkerPort {
     pub fn from_console_port(port: &mut ConsolePort) -> WorkerPort {
         let in_avail_evt = port.clone_in_avail_evt().unwrap();
+        let in_space_evt = port.clone_in_space_evt().unwrap();
         let input_buffer = port.clone_input_buffer();
         let output = port
             .take_output()
@@ -53,6 +55,7 @@ impl WorkerPort {
         WorkerPort {
             info,
             in_avail_evt,
+            in_space_evt,
             input_buffer,
             output,
         }
@@ -182,7 +185,7 @@ impl Worker {
 
                         if let (Some(port), Some(receiveq)) = (port, receiveq) {
                             let mut input_buffer = port.input_buffer.lock();
-                            process_receive_queue(&mut input_buffer, receiveq);
+                            process_receive_queue(&mut input_buffer, &port.in_space_evt, receiveq);
                         }
                     }
                     Token::ControlReceiveQueueAvailable => {
@@ -251,10 +254,16 @@ impl Worker {
         }
     }
 
-    fn start_queue(&mut self, idx: usize, queue: Queue) -> anyhow::Result<()> {
+    fn start_queue(&mut self, idx: usize, mut queue: Queue) -> anyhow::Result<()> {
         if let Some(port_id) = receiveq_port_id(idx) {
             self.wait_ctx
                 .add(queue.event(), Token::ReceiveQueueAvailable(port_id))?;
+            if let Some(port) = self.ports.get(port_id as usize) {
+                let mut input_buffer = port.input_buffer.lock();
+                if !input_buffer.is_empty() {
+                    process_receive_queue(&mut input_buffer, &port.in_space_evt, &mut queue);
+                }
+            }
         } else if let Some(port_id) = transmitq_port_id(idx) {
             self.wait_ctx
                 .add(queue.event(), Token::TransmitQueueAvailable(port_id))?;

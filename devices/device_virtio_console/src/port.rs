@@ -5,6 +5,8 @@
 //! Virtio console device per-port functionality.
 
 use std::collections::VecDeque;
+use std::sync::atomic::AtomicBool;
+use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
 use anyhow::Context;
@@ -19,6 +21,10 @@ use serde::Serialize;
 use sync::Mutex;
 
 use crate::sys::spawn_input_thread;
+
+/// Maximum bytes buffered from a host input descriptor before pausing reads so the host receives
+/// backpressure (`EWOULDBLOCK` / blocking write) instead of unbounded heap growth.
+pub const MAX_INPUT_BUFFER_BYTES: usize = 256 * 1024;
 
 /// Each port info for multi-port virtio-console
 #[derive(Clone, Debug)]
@@ -46,6 +52,14 @@ pub struct ConsolePort {
     // available in `input_buffer`.
     in_avail_evt: Event,
 
+    // `in_space_evt` will be signaled by the worker to wake the input thread when `input_buffer`
+    // drains below `MAX_INPUT_BUFFER_BYTES`.
+    in_space_evt: Event,
+
+    // Set around `stop_input_thread()` in `snapshot()` so the Linux input thread only lifts
+    // `MAX_INPUT_BUFFER_BYTES` and drains on `kill_evt` for snapshots, not teardown or restore.
+    drain_on_kill: Arc<AtomicBool>,
+
     input_thread: Option<WorkerThread<InStreamType>>,
 
     keep_descriptors: Vec<Descriptor>,
@@ -65,13 +79,17 @@ impl ConsolePort {
     ) -> Self {
         let input_buffer = Arc::new(Mutex::new(VecDeque::new()));
         let in_avail_evt = Event::new().expect("Event::new() failed");
+        let in_space_evt = Event::new().expect("Event::new() failed");
         keep_rds.push(in_avail_evt.as_raw_descriptor());
+        keep_rds.push(in_space_evt.as_raw_descriptor());
         ConsolePort {
             input,
             output,
             info,
             input_buffer,
             in_avail_evt,
+            in_space_evt,
+            drain_on_kill: Arc::new(AtomicBool::new(false)),
             input_thread: None,
             keep_descriptors: keep_rds.iter().map(|rd| Descriptor(*rd)).collect(),
         }
@@ -81,6 +99,12 @@ impl ConsolePort {
         self.in_avail_evt
             .try_clone()
             .context("clone_in_avail_evt failed")
+    }
+
+    pub fn clone_in_space_evt(&self) -> anyhow::Result<Event> {
+        self.in_space_evt
+            .try_clone()
+            .context("clone_in_space_evt failed")
     }
 
     pub fn clone_input_buffer(&self) -> Arc<Mutex<VecDeque<u8>>> {
@@ -112,8 +136,17 @@ impl ConsolePort {
             let thread_in_avail_evt = self
                 .clone_in_avail_evt()
                 .expect("failed creating input available Event pair");
+            let thread_in_space_evt = self
+                .clone_in_space_evt()
+                .expect("failed creating input space Event pair");
 
-            let thread = spawn_input_thread(input, thread_in_avail_evt, self.input_buffer.clone());
+            let thread = spawn_input_thread(
+                input,
+                thread_in_avail_evt,
+                thread_in_space_evt,
+                self.input_buffer.clone(),
+                self.drain_on_kill.clone(),
+            );
             self.input_thread = Some(thread);
         }
     }
@@ -127,7 +160,9 @@ impl ConsolePort {
 
     pub fn snapshot(&mut self) -> ConsolePortSnapshot {
         // This is only guaranteed to return a consistent state while the input thread is stopped.
+        self.drain_on_kill.store(true, Ordering::Release);
         self.stop_input_thread();
+        self.drain_on_kill.store(false, Ordering::Release);
         let input_buffer = self.input_buffer.lock().iter().copied().collect();
         self.start_input_thread();
         ConsolePortSnapshot { input_buffer }

@@ -4,6 +4,8 @@
 
 use std::collections::VecDeque;
 use std::io;
+use std::sync::atomic::AtomicBool;
+use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::Duration;
 use std::time::Instant;
@@ -26,6 +28,7 @@ use sync::Mutex;
 use crate::device::ConsoleDevice;
 use crate::port::ConsolePort;
 use crate::port::ConsolePortInfo;
+use crate::port::MAX_INPUT_BUFFER_BYTES;
 use crate::Console;
 
 impl SerialDevice for Console {
@@ -98,17 +101,28 @@ impl SerialDevice for ConsolePort {
 ///
 /// * `input` - Data source that the reader thread will wait on to send data back to the buffer
 /// * `in_avail_evt` - Event triggered by the thread when new input is available on the buffer
+/// * `in_space_evt` - Event signaled by the consumer when buffer space becomes available
+/// * `drain_on_kill` - Whether `kill_evt` should lift the buffer cap and drain pending input
 pub(crate) fn spawn_input_thread(
     mut input: InStreamType,
     in_avail_evt: Event,
+    in_space_evt: Event,
     input_buffer: Arc<Mutex<VecDeque<u8>>>,
+    drain_on_kill: Arc<AtomicBool>,
 ) -> WorkerThread<InStreamType> {
     WorkerThread::start("v_console_input", move |kill_evt| {
         // If there is already data, signal immediately.
         if !input_buffer.lock().is_empty() {
             in_avail_evt.signal().unwrap();
         }
-        if let Err(e) = read_input(&mut input, &in_avail_evt, input_buffer, kill_evt) {
+        if let Err(e) = read_input(
+            &mut input,
+            &in_avail_evt,
+            &in_space_evt,
+            input_buffer,
+            kill_evt,
+            drain_on_kill,
+        ) {
             error!("console input thread exited with error: {:#}", e);
         }
         input
@@ -118,32 +132,58 @@ pub(crate) fn spawn_input_thread(
 fn read_input(
     input: &mut InStreamType,
     thread_in_avail_evt: &Event,
+    in_space_evt: &Event,
     buffer: Arc<Mutex<VecDeque<u8>>>,
     kill_evt: Event,
+    drain_on_kill: Arc<AtomicBool>,
 ) -> anyhow::Result<()> {
     #[derive(EventToken)]
     enum Token {
         ConsoleEvent,
+        BufferSpace,
         Kill,
     }
 
-    let wait_ctx: WaitContext<Token> = WaitContext::build_with(&[
-        (&kill_evt, Token::Kill),
-        (input.get_read_notifier(), Token::ConsoleEvent),
-    ])
-    .context("failed creating WaitContext")?;
+    let wait_ctx: WaitContext<Token> =
+        WaitContext::build_with(&[(&kill_evt, Token::Kill), (in_space_evt, Token::BufferSpace)])
+            .context("failed creating WaitContext")?;
 
+    let mut input_enabled = false;
     let mut kill_timeout = None;
     let mut rx_buf = [0u8; 1 << 12];
     'wait: loop {
+        // Lift the buffer cap once `kill_evt` starts a snapshot drain so `ConsolePort::snapshot()`
+        // still drains pending host input up to `TIMEOUT_DURATION`.
+        let space = if kill_timeout.is_some() {
+            rx_buf.len()
+        } else {
+            MAX_INPUT_BUFFER_BYTES.saturating_sub(buffer.lock().len())
+        };
+        if (space > 0) != input_enabled {
+            if space > 0 {
+                wait_ctx
+                    .add(input.get_read_notifier(), Token::ConsoleEvent)
+                    .context("failed adding console input to WaitContext")?;
+            } else {
+                wait_ctx
+                    .delete(input.get_read_notifier())
+                    .context("failed pausing console input in WaitContext")?;
+            }
+            input_enabled = space > 0;
+        }
+
         let events = wait_ctx.wait().context("Failed to wait for events")?;
         for event in events.iter() {
             match event.token {
                 Token::Kill => {
+                    if !drain_on_kill.load(Ordering::Acquire) {
+                        break 'wait;
+                    }
                     // Ignore the kill event until there are no other events to process so that
                     // we drain `input` as much as possible. The next `wait_ctx.wait()` call will
-                    // immediately re-entry this case since we don't call `kill_evt.wait()`.
-                    if events.iter().all(|e| matches!(e.token, Token::Kill)) {
+                    // immediately re-enter this case since we don't call `kill_evt.wait()`. If
+                    // input was paused at the cap, wait one more iteration after re-enabling it.
+                    if input_enabled && events.iter().all(|e| matches!(e.token, Token::Kill)) {
                         break 'wait;
                     }
                     const TIMEOUT_DURATION: Duration = Duration::from_millis(500);
@@ -162,15 +202,26 @@ fn read_input(
                         }
                     }
                 }
+                Token::BufferSpace => {
+                    in_space_evt
+                        .wait()
+                        .context("failed clearing console buffer space event")?;
+                }
                 Token::ConsoleEvent => {
-                    match input.read(&mut rx_buf) {
+                    let read_cap = space.min(rx_buf.len());
+                    match input.read(&mut rx_buf[..read_cap]) {
                         Ok(0) => break 'wait, // Assume the stream of input has ended.
                         Ok(size) => {
-                            buffer.lock().extend(&rx_buf[0..size]);
+                            buffer.lock().extend(&rx_buf[..size]);
                             thread_in_avail_evt.signal().unwrap();
                         }
-                        // Being interrupted is not an error, but everything else is.
-                        Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                        // Being interrupted or hitting EAGAIN on a non-blocking descriptor is
+                        // not an error, but everything else is.
+                        Err(e)
+                            if matches!(
+                                e.kind(),
+                                io::ErrorKind::Interrupted | io::ErrorKind::WouldBlock
+                            ) => {}
                         Err(e) => {
                             return Err(e).context("failed to read console input");
                         }
