@@ -33,7 +33,7 @@ mod mpspec;
 pub mod multiboot_spec;
 
 pub mod acpi;
-mod bzimage;
+pub mod bzimage;
 pub mod cpuid;
 mod gdt;
 pub mod interrupts;

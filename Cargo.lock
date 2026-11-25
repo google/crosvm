@@ -936,6 +936,7 @@ dependencies = [
  "tempfile",
  "usb_util",
  "vm_memory",
+ "x86_64",
 ]
 
 [[package]]

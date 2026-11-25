@@ -31,8 +31,23 @@ cfg-if = { workspace = true }
 [target.'cfg(fuzzing)'.dependencies]
 libfuzzer-sys = "=0.4.4"
 
+[target.'cfg(target_arch = "x86_64")'.dependencies]
+x86_64 = { workspace = true }
+
 [features]
 default = ["disk/qcow"]
+
+[[bin]]
+name = "arm64_image_fuzzer"
+path = "fuzz_targets/arm64_image_fuzzer.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "arm64_lz4_image_fuzzer"
+path = "fuzz_targets/arm64_lz4_image_fuzzer.rs"
+test = false
+doc = false
 
 [[bin]]
 name = "block_fuzzer"
@@ -41,8 +56,20 @@ test = false
 doc = false
 
 [[bin]]
+name = "bzimage_fuzzer"
+path = "fuzz_targets/bzimage_fuzzer.rs"
+test = false
+doc = false
+
+[[bin]]
 name = "fs_server_fuzzer"
 path = "fuzz_targets/fs_server_fuzzer.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "multiboot_fuzzer"
+path = "fuzz_targets/multiboot_fuzzer.rs"
 test = false
 doc = false
 
