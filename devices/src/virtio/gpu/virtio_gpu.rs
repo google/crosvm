@@ -292,22 +292,25 @@ impl VirtioGpuScanout {
         Ok(OkNoData)
     }
 
+    fn will_recreate_surface(
+        &self,
+        new_parent_surface_id: Option<u32>,
+        new_scanout_rect: Option<virtio_gpu_rect>,
+    ) -> bool {
+        self.surface_id.is_none()
+            || self.parent_surface_id != new_parent_surface_id
+            || new_scanout_rect.is_some_and(|rect| {
+                self.width != rect.width.to_native() || self.height != rect.height.to_native()
+            })
+    }
+
     fn create_surface(
         &mut self,
         display: &Rc<RefCell<GpuDisplay>>,
         new_parent_surface_id: Option<u32>,
         new_scanout_rect: Option<virtio_gpu_rect>,
     ) -> VirtioGpuResult {
-        let mut need_to_create = false;
-
-        if self.surface_id.is_none() {
-            need_to_create = true;
-        }
-
-        if self.parent_surface_id != new_parent_surface_id {
-            self.parent_surface_id = new_parent_surface_id;
-            need_to_create = true;
-        }
+        let need_to_create = self.will_recreate_surface(new_parent_surface_id, new_scanout_rect);
 
         if let Some(new_scanout_rect) = new_scanout_rect {
             // The guest may request a new scanout size when modesetting happens (i.e. display
@@ -318,13 +321,8 @@ impl VirtioGpuScanout {
             // (initial display parameters), and (as of the time of writing) only matters to EDID
             // information. EDID info shall remain the same for a given display even if the active
             // resolution has changed.
-            let new_width = new_scanout_rect.width.to_native();
-            let new_height = new_scanout_rect.height.to_native();
-            if !(self.width == new_width && self.height == new_height) {
-                self.width = new_width;
-                self.height = new_height;
-                need_to_create = true;
-            }
+            self.width = new_scanout_rect.width.to_native();
+            self.height = new_scanout_rect.height.to_native();
         }
 
         if !need_to_create {
@@ -348,13 +346,14 @@ impl VirtioGpuScanout {
             }
         };
         let surface_id = display.create_surface(
-            self.parent_surface_id,
+            new_parent_surface_id,
             self.scanout_id,
             &display_params,
             self.scanout_type,
         )?;
 
         self.surface_id = Some(surface_id);
+        self.parent_surface_id = new_parent_surface_id;
 
         Ok(OkNoData)
     }
@@ -365,6 +364,7 @@ impl VirtioGpuScanout {
         }
 
         self.surface_id = None;
+        self.parent_surface_id = None;
     }
 
     fn set_mouse_mode(
@@ -388,8 +388,8 @@ impl VirtioGpuScanout {
     ) -> VirtioGpuResult {
         if let Some(surface_id) = self.surface_id {
             display.borrow_mut().set_position(surface_id, x, y)?;
-            self.position = Some((x, y));
         }
+        self.position = Some((x, y));
         Ok(OkNoData)
     }
 
@@ -1443,6 +1443,35 @@ impl VirtioGpu {
         }
     }
 
+    fn sync_cursor_with_scanout(
+        &mut self,
+        scanout_id: u32,
+        scanout_surface_id: Option<u32>,
+    ) -> VirtioGpuResult {
+        if self.cursor_scanout.parent_scanout_id != Some(scanout_id)
+            || self.cursor_scanout.parent_surface_id == scanout_surface_id
+        {
+            return Ok(OkNoData);
+        }
+
+        let Some(cursor_res_id) = self.cursor_scanout.resource_id else {
+            return Ok(OkNoData);
+        };
+        let Some(cursor_resource) = self.resources.get_mut(&cursor_res_id.get()) else {
+            self.cursor_scanout.resource_id = None;
+            self.cursor_scanout.parent_scanout_id = None;
+            return Ok(OkNoData);
+        };
+
+        self.cursor_scanout
+            .create_surface(&self.display, scanout_surface_id, None)?;
+        if let Some((x, y)) = self.cursor_scanout.position {
+            self.cursor_scanout.set_position(&self.display, x, y)?;
+        }
+        self.cursor_scanout
+            .flush(&self.display, cursor_resource, &mut self.rutabaga)
+    }
+
     fn update_scanout_resource(
         &mut self,
         scanout_type: SurfaceType,
@@ -1460,42 +1489,68 @@ impl VirtioGpu {
         // This does not require the scanout to still exist: the guest may disable a scanout after
         // the host has already removed the display, e.g. while handling a display hotplug.
         if resource_id == 0 {
-            let scanout = match scanout_type {
-                // All scanouts share one cursor, so only disable it from the scanout it is on.
-                SurfaceType::Cursor => Some(&mut self.cursor_scanout)
-                    .filter(|cursor| cursor.parent_scanout_id == Some(scanout_id)),
-                SurfaceType::Scanout => self.scanouts.get_mut(&scanout_id),
-            };
-            if let Some(scanout) = scanout {
-                // Ignore any initial set_scanout(..., resource_id: 0) calls.
-                if scanout.resource_id.take().is_some() {
-                    scanout.release_surface(&self.display);
+            match scanout_type {
+                SurfaceType::Cursor => {
+                    // All scanouts share one cursor, so only disable it from the scanout it is on.
+                    if self.cursor_scanout.parent_scanout_id == Some(scanout_id) {
+                        if self.cursor_scanout.resource_id.take().is_some() {
+                            self.cursor_scanout.release_surface(&self.display);
+                        }
+                        self.cursor_scanout.parent_scanout_id = None;
+                    }
                 }
-                scanout.parent_scanout_id = None;
+                SurfaceType::Scanout => {
+                    if let Some(scanout) = self.scanouts.get_mut(&scanout_id) {
+                        // Ignore any initial set_scanout(..., resource_id: 0) calls.
+                        if scanout.resource_id.take().is_some() {
+                            if self.cursor_scanout.parent_scanout_id == Some(scanout_id) {
+                                self.cursor_scanout.release_surface(&self.display);
+                            }
+                            scanout.release_surface(&self.display);
+                        }
+                    }
+                }
             }
             return Ok(OkNoData);
         }
 
-        let scanout: &mut VirtioGpuScanout;
-        let mut scanout_parent_surface_id = None;
-
-        match scanout_type {
+        let scanout = match scanout_type {
             SurfaceType::Cursor => {
-                let parent_scanout_id = scanout_id;
-
-                scanout_parent_surface_id = self
+                let scanout_parent_surface_id = self
                     .scanouts
-                    .get(&parent_scanout_id)
-                    .ok_or(ErrInvalidScanoutId)
-                    .map(|parent_scanout| parent_scanout.surface_id)?;
-
-                scanout = &mut self.cursor_scanout;
+                    .get(&scanout_id)
+                    .ok_or(ErrInvalidScanoutId)?
+                    .surface_id;
+                if !self.resources.contains_key(&resource_id) {
+                    return Err(ErrInvalidResourceId);
+                }
+                if let Some(scanout_parent_surface_id) = scanout_parent_surface_id {
+                    self.cursor_scanout.create_surface(
+                        &self.display,
+                        Some(scanout_parent_surface_id),
+                        scanout_rect,
+                    )?;
+                } else {
+                    self.cursor_scanout.release_surface(&self.display);
+                }
+                self.cursor_scanout.parent_scanout_id = Some(scanout_id);
+                &mut self.cursor_scanout
             }
             SurfaceType::Scanout => {
-                scanout = self
+                let scanout = self
                     .scanouts
                     .get_mut(&scanout_id)
                     .ok_or(ErrInvalidScanoutId)?;
+                if !self.resources.contains_key(&resource_id) {
+                    return Err(ErrInvalidResourceId);
+                }
+                if self.cursor_scanout.parent_scanout_id == Some(scanout_id)
+                    && scanout.will_recreate_surface(None, scanout_rect)
+                {
+                    self.cursor_scanout.release_surface(&self.display);
+                }
+                scanout.create_surface(&self.display, None, scanout_rect)?;
+                scanout
             }
         };
 
@@ -1503,22 +1558,6 @@ impl VirtioGpu {
             .resources
             .get_mut(&resource_id)
             .ok_or(ErrInvalidResourceId)?;
-
-        // Ensure scanout has a display surface.
-        match scanout_type {
-            SurfaceType::Cursor => {
-                if let Some(scanout_parent_surface_id) = scanout_parent_surface_id {
-                    scanout.create_surface(
-                        &self.display,
-                        Some(scanout_parent_surface_id),
-                        scanout_rect,
-                    )?;
-                }
-            }
-            SurfaceType::Scanout => {
-                scanout.create_surface(&self.display, None, scanout_rect)?;
-            }
-        }
 
         let info = scanout_data.map(|scanout_data| Resource3DInfo {
             width: scanout_data.width,
@@ -1539,8 +1578,15 @@ impl VirtioGpu {
             None => return Ok(OkNoData),
         };
         scanout.resource_id = Some(resource_id);
-        if scanout_type == SurfaceType::Cursor {
-            scanout.parent_scanout_id = Some(scanout_id);
+        let scanout_surface_id = scanout.surface_id;
+
+        if scanout_type == SurfaceType::Scanout {
+            if let Err(e) = self.sync_cursor_with_scanout(scanout_id, scanout_surface_id) {
+                self.cursor_scanout.release_surface(&self.display);
+                self.cursor_scanout.resource_id = None;
+                self.cursor_scanout.parent_scanout_id = None;
+                error!("failed to sync cursor with scanout {}: {}", scanout_id, e);
+            }
         }
 
         Ok(OkNoData)
@@ -1719,8 +1765,8 @@ mod tests {
     }
 
     fn create_exportable_resource(virtio_gpu: &mut VirtioGpu, resource_id: u32) {
-        let ctx_id = 1;
-        let query_ring_id = 100;
+        let ctx_id = resource_id;
+        let query_ring_id = 100 + resource_id;
         let mut ring_buf = vec![0u8; 4096];
         virtio_gpu.rutabaga.create_context(ctx_id, 0, None).unwrap();
         virtio_gpu
@@ -2114,41 +2160,95 @@ mod tests {
     #[test]
     fn disable_cursor_only_from_its_scanout() {
         let mut virtio_gpu = new_test_virtio_gpu();
-        let resource_id = 1;
-        create_exportable_resource(&mut virtio_gpu, resource_id);
+        let scanout_resource_id = 1;
+        let cursor_resource_id = 2;
+        create_exportable_resource(&mut virtio_gpu, scanout_resource_id);
+        create_exportable_resource(&mut virtio_gpu, cursor_resource_id);
+
+        virtio_gpu
+            .set_scanout(scanout_rect(800, 600), 0, scanout_resource_id, None)
+            .unwrap();
+        virtio_gpu
+            .set_scanout(scanout_rect(800, 600), 1, scanout_resource_id, None)
+            .unwrap();
 
         // The guest moves the cursor from display 0 to display 1, then disables the cursor plane
         // of display 0.
         virtio_gpu
-            .update_scanout_resource(SurfaceType::Cursor, None, 0, None, resource_id)
+            .update_cursor(cursor_resource_id, 0, 10, 20)
             .unwrap();
+        let cursor_surface_0 = virtio_gpu.cursor_scanout.surface_id.unwrap();
         assert_eq!(virtio_gpu.cursor_scanout.parent_scanout_id, Some(0));
+        assert_eq!(
+            virtio_gpu.cursor_scanout.parent_surface_id,
+            virtio_gpu.scanouts[&0].surface_id
+        );
+        assert!(virtio_gpu.display.borrow().has_surface(cursor_surface_0));
+        assert_eq!(
+            virtio_gpu
+                .display
+                .borrow()
+                .surface_position(cursor_surface_0),
+            Some((10, 20))
+        );
+
         virtio_gpu
-            .update_scanout_resource(SurfaceType::Cursor, None, 1, None, resource_id)
+            .update_cursor(cursor_resource_id, 1, 30, 40)
             .unwrap();
+        let cursor_surface_1 = virtio_gpu.cursor_scanout.surface_id.unwrap();
+        assert_ne!(cursor_surface_0, cursor_surface_1);
+        assert!(!virtio_gpu.display.borrow().has_surface(cursor_surface_0));
         assert_eq!(virtio_gpu.cursor_scanout.parent_scanout_id, Some(1));
+        assert_eq!(
+            virtio_gpu.cursor_scanout.parent_surface_id,
+            virtio_gpu.scanouts[&1].surface_id
+        );
+        assert_eq!(
+            virtio_gpu
+                .display
+                .borrow()
+                .surface_position(cursor_surface_1),
+            Some((30, 40))
+        );
+
         virtio_gpu.update_cursor(0, 0, 0, 0).unwrap();
 
         // The cursor stays on display 1.
         assert_eq!(virtio_gpu.cursor_scanout.parent_scanout_id, Some(1));
+        assert_eq!(virtio_gpu.cursor_scanout.surface_id, Some(cursor_surface_1));
+        assert!(virtio_gpu.display.borrow().has_surface(cursor_surface_1));
         assert!(virtio_gpu.cursor_scanout.resource_id.is_some());
 
         // Disabling it from display 1 works.
         virtio_gpu.update_cursor(0, 1, 0, 0).unwrap();
         assert_eq!(virtio_gpu.cursor_scanout.parent_scanout_id, None);
+        assert_eq!(virtio_gpu.cursor_scanout.surface_id, None);
+        assert_eq!(virtio_gpu.cursor_scanout.parent_surface_id, None);
+        assert!(!virtio_gpu.display.borrow().has_surface(cursor_surface_1));
         assert!(virtio_gpu.cursor_scanout.resource_id.is_none());
     }
 
     #[test]
     fn remove_display_releases_its_cursor() {
         let mut virtio_gpu = new_test_virtio_gpu();
-        let resource_id = 1;
-        create_exportable_resource(&mut virtio_gpu, resource_id);
+        let scanout_resource_id = 1;
+        let cursor_resource_id = 2;
+        create_exportable_resource(&mut virtio_gpu, scanout_resource_id);
+        create_exportable_resource(&mut virtio_gpu, cursor_resource_id);
+
+        virtio_gpu
+            .set_scanout(scanout_rect(800, 600), 0, scanout_resource_id, None)
+            .unwrap();
+        virtio_gpu
+            .set_scanout(scanout_rect(800, 600), 1, scanout_resource_id, None)
+            .unwrap();
 
         // Removing a display the cursor is not on keeps the cursor.
         virtio_gpu
-            .update_scanout_resource(SurfaceType::Cursor, None, 1, None, resource_id)
+            .update_cursor(cursor_resource_id, 1, 10, 20)
             .unwrap();
+        let cursor_surface = virtio_gpu.cursor_scanout.surface_id.unwrap();
+        assert!(virtio_gpu.display.borrow().has_surface(cursor_surface));
         assert!(matches!(
             virtio_gpu.process_gpu_control_command(GpuControlCommand::RemoveDisplays {
                 display_ids: vec![0],
@@ -2156,9 +2256,11 @@ mod tests {
             GpuControlResult::DisplaysUpdated
         ));
         assert_eq!(virtio_gpu.cursor_scanout.parent_scanout_id, Some(1));
+        assert_eq!(virtio_gpu.cursor_scanout.surface_id, Some(cursor_surface));
+        assert!(virtio_gpu.display.borrow().has_surface(cursor_surface));
         assert!(virtio_gpu.cursor_scanout.resource_id.is_some());
 
-        // Removing the display the cursor is on releases the cursor.
+        // Removing the display the cursor is on releases the cursor before the parent surface.
         assert!(matches!(
             virtio_gpu.process_gpu_control_command(GpuControlCommand::RemoveDisplays {
                 display_ids: vec![1],
@@ -2166,9 +2268,137 @@ mod tests {
             GpuControlResult::DisplaysUpdated
         ));
         assert_eq!(virtio_gpu.cursor_scanout.parent_scanout_id, None);
+        assert_eq!(virtio_gpu.cursor_scanout.surface_id, None);
+        assert!(!virtio_gpu.display.borrow().has_surface(cursor_surface));
         assert!(virtio_gpu.cursor_scanout.resource_id.is_none());
 
         // The guest then disables the cursor plane of the removed display.
         virtio_gpu.update_cursor(0, 1, 0, 0).unwrap();
+    }
+
+    #[test]
+    fn update_cursor_before_set_scanout_releases_stale_surface_and_attaches_on_scanout() {
+        let mut virtio_gpu = new_test_virtio_gpu();
+        let scanout_resource_id = 1;
+        let cursor_resource_id = 2;
+        create_exportable_resource(&mut virtio_gpu, scanout_resource_id);
+        create_exportable_resource(&mut virtio_gpu, cursor_resource_id);
+
+        virtio_gpu
+            .set_scanout(scanout_rect(800, 600), 0, scanout_resource_id, None)
+            .unwrap();
+        virtio_gpu
+            .update_cursor(cursor_resource_id, 0, 10, 20)
+            .unwrap();
+        let cursor_surface_0 = virtio_gpu.cursor_scanout.surface_id.unwrap();
+
+        // CursorQueue runs before CtrlQueue, so `update_cursor` and `move_cursor` on display 1 can
+        // arrive before `set_scanout` allocates display 1's surface. The stale cursor surface on
+        // display 0 must be released immediately so removing display 0 does not release a parent
+        // surface while its child cursor surface is still attached.
+        virtio_gpu
+            .update_cursor(cursor_resource_id, 1, 30, 40)
+            .unwrap();
+        virtio_gpu.move_cursor(1, 50, 60).unwrap();
+        assert_eq!(virtio_gpu.cursor_scanout.parent_scanout_id, Some(1));
+        assert_eq!(virtio_gpu.cursor_scanout.surface_id, None);
+        assert_eq!(virtio_gpu.cursor_scanout.parent_surface_id, None);
+        assert!(!virtio_gpu.display.borrow().has_surface(cursor_surface_0));
+
+        assert!(matches!(
+            virtio_gpu.process_gpu_control_command(GpuControlCommand::RemoveDisplays {
+                display_ids: vec![0],
+            }),
+            GpuControlResult::DisplaysUpdated
+        ));
+
+        // Once `set_scanout` creates display 1's surface, the pending cursor attaches to it with
+        // the latest position and imports `cursor_resource_id` onto the new cursor surface.
+        virtio_gpu
+            .set_scanout(scanout_rect(1024, 768), 1, scanout_resource_id, None)
+            .unwrap();
+        let cursor_surface_1 = virtio_gpu.cursor_scanout.surface_id.unwrap();
+        assert_eq!(
+            virtio_gpu.cursor_scanout.parent_surface_id,
+            virtio_gpu.scanouts[&1].surface_id
+        );
+        assert!(virtio_gpu.display.borrow().has_surface(cursor_surface_1));
+        assert_eq!(
+            virtio_gpu
+                .display
+                .borrow()
+                .surface_position(cursor_surface_1),
+            Some((50, 60))
+        );
+        assert!(!virtio_gpu.resources[&scanout_resource_id]
+            .display_import
+            .contains_key(&cursor_surface_1));
+        let cursor_import_1 =
+            virtio_gpu.resources[&cursor_resource_id].display_import[&cursor_surface_1];
+        assert!(virtio_gpu
+            .display
+            .borrow_mut()
+            .flip_to(cursor_surface_1, cursor_import_1, None, None, None)
+            .is_ok());
+
+        // Changing display 1's resolution releases the child cursor surface before recreating the
+        // parent surface, then re-parents the cursor with its position and resource import.
+        virtio_gpu
+            .set_scanout(scanout_rect(1280, 720), 1, scanout_resource_id, None)
+            .unwrap();
+        let cursor_surface_2 = virtio_gpu.cursor_scanout.surface_id.unwrap();
+        assert_ne!(cursor_surface_1, cursor_surface_2);
+        assert!(!virtio_gpu.display.borrow().has_surface(cursor_surface_1));
+        assert_eq!(
+            virtio_gpu.cursor_scanout.parent_surface_id,
+            virtio_gpu.scanouts[&1].surface_id
+        );
+        assert_eq!(
+            virtio_gpu
+                .display
+                .borrow()
+                .surface_position(cursor_surface_2),
+            Some((50, 60))
+        );
+        let cursor_import_2 =
+            virtio_gpu.resources[&cursor_resource_id].display_import[&cursor_surface_2];
+        assert!(virtio_gpu
+            .display
+            .borrow_mut()
+            .flip_to(cursor_surface_2, cursor_import_2, None, None, None)
+            .is_ok());
+
+        // Disabling display 1 releases its cursor surface before the parent surface, and
+        // re-enabling re-attaches the cursor with its position and resource import.
+        virtio_gpu
+            .set_scanout(scanout_rect(1280, 720), 1, 0, None)
+            .unwrap();
+        assert_eq!(virtio_gpu.cursor_scanout.surface_id, None);
+        assert_eq!(virtio_gpu.cursor_scanout.parent_surface_id, None);
+        assert!(!virtio_gpu.display.borrow().has_surface(cursor_surface_2));
+
+        virtio_gpu
+            .set_scanout(scanout_rect(1280, 720), 1, scanout_resource_id, None)
+            .unwrap();
+        let cursor_surface_3 = virtio_gpu.cursor_scanout.surface_id.unwrap();
+        assert_eq!(
+            virtio_gpu.cursor_scanout.parent_surface_id,
+            virtio_gpu.scanouts[&1].surface_id
+        );
+        assert!(virtio_gpu.display.borrow().has_surface(cursor_surface_3));
+        assert_eq!(
+            virtio_gpu
+                .display
+                .borrow()
+                .surface_position(cursor_surface_3),
+            Some((50, 60))
+        );
+        let cursor_import_3 =
+            virtio_gpu.resources[&cursor_resource_id].display_import[&cursor_surface_3];
+        assert!(virtio_gpu
+            .display
+            .borrow_mut()
+            .flip_to(cursor_surface_3, cursor_import_3, None, None, None)
+            .is_ok());
     }
 }

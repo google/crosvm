@@ -58,6 +58,7 @@ struct StubSurface {
     height: u32,
     buffer: Option<Buffer>,
     imports: Arc<Mutex<StubImportSet>>,
+    position: Option<(u32, u32)>,
 }
 
 impl StubSurface {
@@ -104,6 +105,14 @@ impl GpuDisplaySurface for StubSurface {
         }
         Ok(Waitable::signaled())
     }
+
+    fn set_position(&mut self, x: u32, y: u32) {
+        self.position = Some((x, y));
+    }
+
+    fn position(&self) -> Option<(u32, u32)> {
+        self.position
+    }
 }
 
 impl Drop for StubSurface {
@@ -114,6 +123,7 @@ pub struct DisplayStub {
     /// This event is never triggered and is used solely to fulfill AsRawDescriptor.
     event: Event,
     surface_imports: HashMap<u32, Arc<Mutex<StubImportSet>>>,
+    surface_parents: HashMap<u32, Option<u32>>,
 }
 
 impl DisplayStub {
@@ -123,6 +133,7 @@ impl DisplayStub {
         Ok(DisplayStub {
             event,
             surface_imports: HashMap::new(),
+            surface_parents: HashMap::new(),
         })
     }
 }
@@ -136,21 +147,27 @@ impl DisplayT for DisplayStub {
         display_params: &DisplayParameters,
         _surf_type: SurfaceType,
     ) -> GpuDisplayResult<Box<dyn GpuDisplaySurface>> {
-        if parent_surface_id.is_some() {
-            return Err(GpuDisplayError::Unsupported);
-        }
-
         let (width, height) = display_params.get_virtual_display_size();
+        self.surface_parents.insert(surface_id, parent_surface_id);
         let imports = Arc::clone(self.surface_imports.entry(surface_id).or_default());
         Ok(Box::new(StubSurface {
             width,
             height,
             buffer: None,
             imports,
+            position: None,
         }))
     }
 
     fn release_surface(&mut self, surface_id: u32) {
+        assert!(
+            !self
+                .surface_parents
+                .values()
+                .any(|&parent_id| parent_id == Some(surface_id)),
+            "released parent surface {surface_id} while a child surface is still attached"
+        );
+        self.surface_parents.remove(&surface_id);
         self.surface_imports.remove(&surface_id);
     }
 
@@ -180,5 +197,52 @@ impl SysDisplayT for DisplayStub {}
 impl AsRawDescriptor for DisplayStub {
     fn as_raw_descriptor(&self) -> RawDescriptor {
         self.event.as_raw_descriptor()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use vm_control::gpu::DisplayMode;
+
+    use super::*;
+    use crate::GpuDisplay;
+
+    #[test]
+    #[should_panic(expected = "released parent surface")]
+    fn release_parent_before_child_panics() {
+        let mut display = GpuDisplay::open_stub().unwrap();
+        let params = DisplayParameters::default_with_mode(DisplayMode::Windowed(800, 600));
+        let parent_id = display
+            .create_surface(None, Some(0), &params, SurfaceType::Scanout)
+            .unwrap();
+        let _child_id = display
+            .create_surface(Some(parent_id), None, &params, SurfaceType::Cursor)
+            .unwrap();
+
+        display.release_surface(parent_id);
+    }
+
+    #[test]
+    fn release_child_before_parent_and_track_position() {
+        let mut display = GpuDisplay::open_stub().unwrap();
+        let params = DisplayParameters::default_with_mode(DisplayMode::Windowed(800, 600));
+        let parent_id = display
+            .create_surface(None, Some(0), &params, SurfaceType::Scanout)
+            .unwrap();
+        let child_id = display
+            .create_surface(Some(parent_id), None, &params, SurfaceType::Cursor)
+            .unwrap();
+
+        assert!(display.has_surface(parent_id));
+        assert!(display.has_surface(child_id));
+        assert_eq!(display.surface_position(child_id), None);
+
+        display.set_position(child_id, 12, 34).unwrap();
+        assert_eq!(display.surface_position(child_id), Some((12, 34)));
+
+        display.release_surface(child_id);
+        assert!(!display.has_surface(child_id));
+        display.release_surface(parent_id);
+        assert!(!display.has_surface(parent_id));
     }
 }

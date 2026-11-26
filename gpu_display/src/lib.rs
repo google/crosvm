@@ -265,6 +265,11 @@ trait GpuDisplaySurface {
         // no-op
     }
 
+    /// Returns the last position set on this surface, if tracked by the backend.
+    fn position(&self) -> Option<(u32, u32)> {
+        None
+    }
+
     /// Returns the type of the completed buffer.
     #[allow(dead_code)]
     fn buffer_completion_type(&self) -> u32 {
@@ -603,6 +608,16 @@ impl GpuDisplay {
     pub fn release_surface(&mut self, surface_id: u32) {
         self.surfaces.remove(&surface_id);
         self.inner.release_surface(surface_id);
+    }
+
+    /// Returns true if a surface with the given handle currently exists.
+    pub fn has_surface(&self, surface_id: u32) -> bool {
+        self.surfaces.contains_key(&surface_id)
+    }
+
+    /// Returns the last position set on the identified surface, if tracked by the backend.
+    pub fn surface_position(&self, surface_id: u32) -> Option<(u32, u32)> {
+        self.surfaces.get(&surface_id)?.position()
     }
 
     /// Gets a reference to an unused framebuffer for the identified surface.
