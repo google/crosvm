@@ -285,6 +285,12 @@ fn get_gpu_render_server_environment(
         );
     }
 
+    // Disable self-modifying text pages in NVIDIA Vulkan/OpenGL drivers so the render server
+    // seccomp policy does not need to allow W+X mprotect mappings.
+    if !env.contains_key("__GL_WRITE_TEXT_SECTION") {
+        env.insert("__GL_WRITE_TEXT_SECTION".to_string(), "0".to_string());
+    }
+
     Ok(env.iter().map(|(k, v)| format!("{k}={v}")).collect())
 }
 
