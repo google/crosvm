@@ -163,7 +163,7 @@ unsafe extern "C" fn error_callback(message: *const c_char) {
     .unwrap_or_else(|_| abort())
 }
 
-struct AndroidDisplayContextWrapper(NonNull<AndroidDisplayContext>);
+pub(crate) struct AndroidDisplayContextWrapper(NonNull<AndroidDisplayContext>);
 
 impl Drop for AndroidDisplayContextWrapper {
     fn drop(&mut self) {
@@ -171,6 +171,8 @@ impl Drop for AndroidDisplayContextWrapper {
         unsafe { destroy_android_display_context(self.0.as_ptr()) };
     }
 }
+
+pub(crate) struct AndroidDisplaySurfaceWrapper(NonNull<AndroidDisplaySurface>);
 
 impl Default for ANativeWindow_Buffer {
     fn default() -> Self {
@@ -212,10 +214,44 @@ pub struct AHardwareBufferInfo {
 ///
 /// Keeping one buffer object per imported guest resource, instead of recreating it on every flip,
 /// gives the buffer a stable identity so the Android display stack can cache it.
-struct ImportedBuffer(NonNull<AHardwareBuffer>);
+pub(crate) struct ImportedBuffer(NonNull<AHardwareBuffer>);
 
-impl ImportedBuffer {
-    fn import(context: &AndroidDisplayContextWrapper, info: &AhbInfo) -> anyhow::Result<Self> {
+impl Drop for ImportedBuffer {
+    fn drop(&mut self) {
+        // SAFETY: the buffer was returned by `android_display_import_buffer` and is released
+        // exactly once.
+        unsafe { android_display_release_buffer(self.0.as_ptr()) };
+    }
+}
+
+pub(crate) trait BufferOps: Clone + 'static {
+    type Buffer;
+
+    fn import_buffer(
+        &self,
+        context: &AndroidDisplayContextWrapper,
+        info: &AhbInfo,
+    ) -> anyhow::Result<Self::Buffer>;
+
+    fn flip_to_imported(
+        &self,
+        context: &AndroidDisplayContextWrapper,
+        surface: &AndroidDisplaySurfaceWrapper,
+        buffer: &Self::Buffer,
+    );
+}
+
+#[derive(Clone, Copy, Default)]
+pub(crate) struct NativeBufferOps;
+
+impl BufferOps for NativeBufferOps {
+    type Buffer = ImportedBuffer;
+
+    fn import_buffer(
+        &self,
+        context: &AndroidDisplayContextWrapper,
+        info: &AhbInfo,
+    ) -> anyhow::Result<ImportedBuffer> {
         let fds: Vec<i32> = info.fds.iter().map(|fd| fd.as_fd().as_raw_fd()).collect();
         let ahb_info = AHardwareBufferInfo {
             num_fds: fds.len(),
@@ -230,26 +266,36 @@ impl ImportedBuffer {
             .map(ImportedBuffer)
             .context("failed to import AHardwareBuffer")
     }
-}
 
-impl Drop for ImportedBuffer {
-    fn drop(&mut self) {
-        // SAFETY: the buffer was returned by `android_display_import_buffer` and is released
-        // exactly once.
-        unsafe { android_display_release_buffer(self.0.as_ptr()) };
+    fn flip_to_imported(
+        &self,
+        context: &AndroidDisplayContextWrapper,
+        surface: &AndroidDisplaySurfaceWrapper,
+        buffer: &ImportedBuffer,
+    ) {
+        // SAFETY: context and surface are opaque handles, and the buffer stays alive for the
+        // duration of the call. `android_display_flip_to_imported` takes its own references.
+        unsafe {
+            android_display_flip_to_imported(
+                context.0.as_ptr(),
+                surface.0.as_ptr(),
+                buffer.0.as_ptr(),
+            )
+        };
     }
 }
 
 // The key is an import id.
-type AHardwareBufferImportMap = HashMap<u32, ImportedBuffer>;
+type AHardwareBufferImportMap<B> = HashMap<u32, B>;
 
-struct AndroidSurface {
+struct AndroidSurface<Ops: BufferOps> {
     context: Rc<AndroidDisplayContextWrapper>,
-    surface: NonNull<AndroidDisplaySurface>,
-    ahb_import_map: Arc<RwLock<AHardwareBufferImportMap>>,
+    surface: AndroidDisplaySurfaceWrapper,
+    ahb_import_map: Arc<RwLock<AHardwareBufferImportMap<Ops::Buffer>>>,
+    buffer_ops: Ops,
 }
 
-impl GpuDisplaySurface for AndroidSurface {
+impl<Ops: BufferOps> GpuDisplaySurface for AndroidSurface<Ops> {
     fn framebuffer(&mut self) -> Option<GpuDisplayFramebuffer> {
         let mut anb = ANativeWindow_Buffer::default();
         // SAFETY: context and surface are opaque handles and buf is used as the out parameter to
@@ -257,7 +303,7 @@ impl GpuDisplaySurface for AndroidSurface {
         let success = unsafe {
             get_android_surface_buffer(
                 self.context.0.as_ptr(),
-                self.surface.as_ptr(),
+                self.surface.0.as_ptr(),
                 &mut anb as *mut ANativeWindow_Buffer,
             )
         };
@@ -270,7 +316,7 @@ impl GpuDisplaySurface for AndroidSurface {
 
     fn flip(&mut self) {
         // SAFETY: context and surface are opaque handles.
-        unsafe { post_android_surface_buffer(self.context.0.as_ptr(), self.surface.as_ptr()) }
+        unsafe { post_android_surface_buffer(self.context.0.as_ptr(), self.surface.0.as_ptr()) }
     }
 
     fn set_position(&mut self, x: u32, y: u32) {
@@ -289,25 +335,19 @@ impl GpuDisplaySurface for AndroidSurface {
         let buffer = ahb_import_map
             .get(&import_id)
             .ok_or(GpuDisplayError::InvalidImportId)?;
-        // SAFETY: context and surface are opaque handles, and the buffer stays alive for the
-        // duration of the call. `android_display_flip_to_imported` takes its own references.
-        unsafe {
-            android_display_flip_to_imported(
-                self.context.0.as_ptr(),
-                self.surface.as_ptr(),
-                buffer.0.as_ptr(),
-            )
-        };
+        self.buffer_ops
+            .flip_to_imported(&self.context, &self.surface, buffer);
         Ok(Waitable::signaled())
     }
 }
 
-pub struct DisplayAndroid {
+pub(crate) struct DisplayAndroid<Ops: BufferOps = NativeBufferOps> {
     context: Rc<AndroidDisplayContextWrapper>,
     /// This event is never triggered and is used solely to fulfill AsRawDescriptor.
     event: Event,
     // The key is a surface id.
-    surface_ahbs_map: HashMap<u32, Arc<RwLock<AHardwareBufferImportMap>>>,
+    surface_ahbs_map: HashMap<u32, Arc<RwLock<AHardwareBufferImportMap<Ops::Buffer>>>>,
+    buffer_ops: Ops,
 }
 
 impl DisplayAndroid {
@@ -324,11 +364,12 @@ impl DisplayAndroid {
             context: context.into(),
             event,
             surface_ahbs_map: HashMap::new(),
+            buffer_ops: NativeBufferOps,
         })
     }
 }
 
-impl DisplayT for DisplayAndroid {
+impl<Ops: BufferOps> DisplayT for DisplayAndroid<Ops> {
     fn create_surface(
         &mut self,
         parent_surface_id: Option<u32>,
@@ -352,8 +393,9 @@ impl DisplayT for DisplayAndroid {
 
         Ok(Box::new(AndroidSurface {
             context: self.context.clone(),
-            surface,
+            surface: AndroidDisplaySurfaceWrapper(surface),
             ahb_import_map: Arc::clone(ahb_import_map),
+            buffer_ops: self.buffer_ops.clone(),
         }))
     }
 
@@ -371,7 +413,7 @@ impl DisplayT for DisplayAndroid {
         else {
             bail!("gpu_display_android only supports AHardwareBufferInfo imports");
         };
-        let buffer = ImportedBuffer::import(&self.context, &info)?;
+        let buffer = self.buffer_ops.import_buffer(&self.context, &info)?;
 
         {
             let mut ahbs = self
@@ -394,35 +436,87 @@ impl DisplayT for DisplayAndroid {
     }
 }
 
-impl SysDisplayT for DisplayAndroid {}
+impl<Ops: BufferOps> SysDisplayT for DisplayAndroid<Ops> {}
 
-impl AsRawDescriptor for DisplayAndroid {
+impl<Ops: BufferOps> AsRawDescriptor for DisplayAndroid<Ops> {
     fn as_raw_descriptor(&self) -> RawDescriptor {
         self.event.as_raw_descriptor()
     }
 }
 
-// These tests rely on the stub native interface, which tracks imported buffers.
-#[cfg(all(test, feature = "android_display_stub"))]
+#[cfg(test)]
 mod tests {
+    use std::cell::RefCell;
     use std::mem::ManuallyDrop;
 
     use super::*;
-    use crate::gpu_display_android_stub::flipped_buffers;
-    use crate::gpu_display_android_stub::imported_buffer_count;
-    use crate::gpu_display_android_stub::live_imported_buffers;
-    use crate::gpu_display_android_stub::reset_test_state;
 
-    fn create_test_display() -> ManuallyDrop<DisplayAndroid> {
-        reset_test_state();
-        ManuallyDrop::new(DisplayAndroid {
+    #[derive(Default)]
+    struct MockBufferState {
+        imported: usize,
+        live: usize,
+        flipped: Vec<usize>,
+        fail_import: bool,
+    }
+
+    #[derive(Clone, Default)]
+    struct MockBufferOps {
+        state: Rc<RefCell<MockBufferState>>,
+    }
+
+    struct MockBuffer {
+        id: usize,
+        state: Rc<RefCell<MockBufferState>>,
+    }
+
+    impl Drop for MockBuffer {
+        fn drop(&mut self) {
+            self.state.borrow_mut().live -= 1;
+        }
+    }
+
+    impl BufferOps for MockBufferOps {
+        type Buffer = MockBuffer;
+
+        fn import_buffer(
+            &self,
+            _context: &AndroidDisplayContextWrapper,
+            _info: &AhbInfo,
+        ) -> anyhow::Result<MockBuffer> {
+            let mut state = self.state.borrow_mut();
+            if state.fail_import {
+                bail!("mock import failed");
+            }
+            state.imported += 1;
+            state.live += 1;
+            Ok(MockBuffer {
+                id: state.imported,
+                state: Rc::clone(&self.state),
+            })
+        }
+
+        fn flip_to_imported(
+            &self,
+            _context: &AndroidDisplayContextWrapper,
+            _surface: &AndroidDisplaySurfaceWrapper,
+            buffer: &MockBuffer,
+        ) {
+            self.state.borrow_mut().flipped.push(buffer.id);
+        }
+    }
+
+    fn create_test_display() -> (ManuallyDrop<DisplayAndroid<MockBufferOps>>, MockBufferOps) {
+        let buffer_ops = MockBufferOps::default();
+        let display = ManuallyDrop::new(DisplayAndroid {
             context: Rc::new(AndroidDisplayContextWrapper(NonNull::dangling())),
             event: Event::new().unwrap(),
             surface_ahbs_map: HashMap::new(),
-        })
+            buffer_ops: buffer_ops.clone(),
+        });
+        (display, buffer_ops)
     }
 
-    fn import(display: &mut DisplayAndroid, surface_id: u32, import_id: u32) {
+    fn import(display: &mut DisplayAndroid<MockBufferOps>, surface_id: u32, import_id: u32) {
         display
             .import_resource(
                 import_id,
@@ -439,7 +533,7 @@ mod tests {
 
     #[test]
     fn release_import_releases_buffer_and_ignores_released_surface() {
-        let mut display = create_test_display();
+        let (mut display, ops) = create_test_display();
         let surface_id = 1;
         let import_id = 2;
 
@@ -448,14 +542,14 @@ mod tests {
             .read()
             .unwrap()
             .contains_key(&import_id));
-        assert_eq!(live_imported_buffers(), 1);
+        assert_eq!(ops.state.borrow().live, 1);
 
         display.release_import(surface_id, import_id);
         assert!(!display.surface_ahbs_map[&surface_id]
             .read()
             .unwrap()
             .contains_key(&import_id));
-        assert_eq!(live_imported_buffers(), 0);
+        assert_eq!(ops.state.borrow().live, 0);
 
         // Releasing an import for an already released or nonexistent surface should be a no-op
         // and must not insert an empty entry into `surface_ahbs_map`.
@@ -466,30 +560,31 @@ mod tests {
 
     #[test]
     fn release_surface_releases_all_imported_buffers() {
-        let mut display = create_test_display();
+        let (mut display, ops) = create_test_display();
         import(&mut display, 1, 10);
         import(&mut display, 1, 11);
         import(&mut display, 2, 20);
-        assert_eq!(live_imported_buffers(), 3);
+        assert_eq!(ops.state.borrow().live, 3);
 
         display.release_surface(1);
-        assert_eq!(live_imported_buffers(), 1);
+        assert_eq!(ops.state.borrow().live, 1);
         display.release_surface(2);
-        assert_eq!(live_imported_buffers(), 0);
+        assert_eq!(ops.state.borrow().live, 0);
     }
 
     #[test]
     fn flip_to_reuses_imported_buffer() {
-        let mut display = create_test_display();
+        let (mut display, ops) = create_test_display();
         let surface_id = 1;
         import(&mut display, surface_id, 10);
         import(&mut display, surface_id, 11);
-        assert_eq!(imported_buffer_count(), 2);
+        assert_eq!(ops.state.borrow().imported, 2);
 
         let mut surface = AndroidSurface {
             context: display.context.clone(),
-            surface: NonNull::dangling(),
+            surface: AndroidDisplaySurfaceWrapper(NonNull::dangling()),
             ahb_import_map: Arc::clone(&display.surface_ahbs_map[&surface_id]),
+            buffer_ops: ops.clone(),
         };
         for import_id in [10, 11, 10, 11] {
             surface.flip_to(import_id, None, None, None).unwrap();
@@ -497,8 +592,8 @@ mod tests {
         assert!(surface.flip_to(12, None, None, None).is_err());
 
         // Flipping never imports again, and each import id always maps to the same buffer.
-        assert_eq!(imported_buffer_count(), 2);
-        let flipped = flipped_buffers();
+        assert_eq!(ops.state.borrow().imported, 2);
+        let flipped = ops.state.borrow().flipped.clone();
         assert_eq!(flipped.len(), 4);
         assert_ne!(flipped[0], flipped[1]);
         assert_eq!(flipped[0], flipped[2]);
@@ -506,6 +601,26 @@ mod tests {
 
         drop(surface);
         display.release_surface(surface_id);
-        assert_eq!(live_imported_buffers(), 0);
+        assert_eq!(ops.state.borrow().live, 0);
+    }
+
+    #[test]
+    fn import_resource_failure_does_not_store_entry() {
+        let (mut display, ops) = create_test_display();
+        ops.state.borrow_mut().fail_import = true;
+
+        let res = display.import_resource(
+            1,
+            1,
+            DisplayExternalResourceImport::AHardwareBuffer {
+                info: AhbInfo {
+                    fds: Vec::new(),
+                    metadata: Vec::new(),
+                },
+            },
+        );
+        assert!(res.is_err());
+        assert!(!display.surface_ahbs_map.contains_key(&1));
+        assert_eq!(ops.state.borrow().live, 0);
     }
 }
