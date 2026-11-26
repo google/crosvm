@@ -16,3 +16,6 @@ socketpair: arg0 == AF_UNIX && arg1 == SOCK_SEQPACKET|SOCK_CLOEXEC && arg2 == 0
 
 # allow signalfd()
 signalfd4: 1
+
+# Rules for broccolini (read-only self-queries: pid=0, new_limit=NULL)
+prlimit64: arg0 == 0 && arg2 == 0
