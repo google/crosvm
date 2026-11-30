@@ -42,11 +42,120 @@ use crate::IoBufMut;
 #[repr(C, packed)]
 struct Packed<T>(T);
 
+/// Minimum byte count to dispatch to architecture-specific bulk inline assembly.
+///
+/// Smaller copies (including fixed-size `read_obj`/`write_obj` calls, where `count` is a
+/// compile-time constant) stay on the portable `Packed<u64..u8>` loop so LLVM can fold the
+/// threshold check away and apply scalar replacement on the private host buffer.
+#[cfg(all(not(any(kani, miri)), target_arch = "x86_64"))]
+const BULK_COPY_THRESHOLD: usize = 512;
+
+#[cfg(all(not(any(kani, miri)), target_arch = "aarch64"))]
+const BULK_COPY_THRESHOLD: usize = 64;
+
+/// Copies `count` bytes from `src` to `dst` via `rep movsb` on x86_64.
+///
+/// Using inline assembly prevents the compiler from eliding, duplicating, or lowering the copy to
+/// a non-volatile `memcpy` on shared Normal memory while letting modern ERMS/FSRM CPUs copy bulk
+/// slices at near-`memcpy` throughput.
+///
+/// # Safety
+///
+/// * `src` must be valid for volatile reads of `count` bytes of Normal memory.
+/// * `dst` must be valid for volatile writes of `count` bytes of Normal memory.
+/// * `[src, src + count)` and `[dst, dst + count)` must not overlap.
+#[cfg(all(not(any(kani, miri)), target_arch = "x86_64"))]
+#[inline]
+#[deny(unsafe_op_in_unsafe_fn)]
+unsafe fn volatile_copy_bulk_x86_64(src: *const u8, dst: *mut u8, count: usize) {
+    // SAFETY: Caller guarantees `src` and `dst` are valid, non-overlapping Normal memory for
+    // `count` bytes. Rust's `asm!` ABI guarantees DF=0 (forward copy) on x86_64 SysV and Windows
+    // x64, and `rep movsb` does not touch the stack or RFLAGS. Omitting `pure`, `readonly`, and
+    // `nomem` ensures the compiler treats this as an opaque memory read/write.
+    unsafe {
+        std::arch::asm!(
+            "rep movsb",
+            inout("rsi") src => _,
+            inout("rdi") dst => _,
+            inout("rcx") count => _,
+            options(nostack, preserves_flags),
+        );
+    }
+}
+
+/// Copies 32-byte chunks from `src` to `dst` via `ldp`/`stp` on aarch64 (using 128-bit NEON
+/// registers when `neon` is enabled, or 64-bit GPRs otherwise). Advances `src` and `dst` by
+/// `count - remaining_count` bytes and returns the remaining tail `(src, dst, remaining_count)`
+/// where `remaining_count < 32`.
+///
+/// Using inline assembly prevents the compiler from eliding, duplicating, or lowering the copy to
+/// a non-volatile `memcpy` on shared Normal memory.
+///
+/// # Safety
+///
+/// * `src` must be valid for volatile reads of `count` bytes of Normal memory.
+/// * `dst` must be valid for volatile writes of `count` bytes of Normal memory.
+/// * `[src, src + count)` and `[dst, dst + count)` must not overlap.
+#[cfg(all(not(any(kani, miri)), target_arch = "aarch64"))]
+#[inline]
+#[deny(unsafe_op_in_unsafe_fn)]
+unsafe fn volatile_copy_bulk_aarch64(
+    mut src: *const u8,
+    mut dst: *mut u8,
+    count: usize,
+) -> (*const u8, *mut u8, usize) {
+    let chunks = count / 32;
+    if chunks == 0 {
+        return (src, dst, count);
+    }
+    // SAFETY: Caller guarantees `src` and `dst` are valid, non-overlapping Normal memory for
+    // `count >= chunks * 32` bytes. `chunks >= 1`, so the loop terminates after `chunks`
+    // iterations, advancing `src` and `dst` by `chunks * 32` bytes. On aarch64 Normal memory,
+    // SIMD and GPR `ldp`/`stp` support arbitrary byte alignment. Omitting `pure`, `readonly`,
+    // `nomem`, and `preserves_flags` reflects memory side effects and `subs` flag updates.
+    unsafe {
+        #[cfg(target_feature = "neon")]
+        std::arch::asm!(
+            "2:",
+            "ldp {q0:q}, {q1:q}, [{src}], #32",
+            "stp {q0:q}, {q1:q}, [{dst}], #32",
+            "subs {n}, {n}, #1",
+            "b.ne 2b",
+            src = inout(reg) src,
+            dst = inout(reg) dst,
+            n = inout(reg) chunks => _,
+            q0 = out(vreg) _,
+            q1 = out(vreg) _,
+            options(nostack),
+        );
+        #[cfg(not(target_feature = "neon"))]
+        std::arch::asm!(
+            "2:",
+            "ldp {t0}, {t1}, [{src}], #16",
+            "ldp {t2}, {t3}, [{src}], #16",
+            "stp {t0}, {t1}, [{dst}], #16",
+            "stp {t2}, {t3}, [{dst}], #16",
+            "subs {n}, {n}, #1",
+            "b.ne 2b",
+            src = inout(reg) src,
+            dst = inout(reg) dst,
+            n = inout(reg) chunks => _,
+            t0 = out(reg) _,
+            t1 = out(reg) _,
+            t2 = out(reg) _,
+            t3 = out(reg) _,
+            options(nostack),
+        );
+    }
+    (src, dst, count % 32)
+}
+
 /// Copies `count` bytes from shared/volatile memory (`src`) into private host memory (`dst`).
 ///
 /// Uses volatile reads on `src` (preventing compiler elision, duplication, or double-fetches when
 /// shared memory is concurrently mutated) and unaligned non-volatile writes on `dst` (allowing
-/// scalar replacement and register promotion on the host side).
+/// scalar replacement and register promotion on the host side). On x86_64 and aarch64, large
+/// copies dispatch to an inline-assembly bulk fast path.
 ///
 /// Intended for shared Normal memory (e.g., guest RAM or shared memory mappings), not Device MMIO
 /// registers that require aligned single-instruction accesses.
@@ -59,10 +168,24 @@ struct Packed<T>(T);
 #[inline]
 #[deny(unsafe_op_in_unsafe_fn)]
 pub unsafe fn volatile_copy_from_raw(mut src: *const u8, mut dst: *mut u8, mut count: usize) {
-    // SAFETY: Caller guarantees `src` is valid for volatile reads of `count` bytes, `dst` is
-    // valid for writes of `count` bytes, and the regions do not overlap. `Packed<T>` has
-    // alignment 1, and `write_unaligned` / `ptr::write` on `u8` require alignment 1 and allow
-    // uninitialized destination memory.
+    #[cfg(all(not(any(kani, miri)), target_arch = "x86_64"))]
+    if count >= BULK_COPY_THRESHOLD {
+        // SAFETY: Trivially matches preconditions.
+        unsafe {
+            volatile_copy_bulk_x86_64(src, dst, count);
+        }
+        return;
+    }
+    #[cfg(all(not(any(kani, miri)), target_arch = "aarch64"))]
+    if count >= BULK_COPY_THRESHOLD {
+        // SAFETY: Trivially matches preconditions.
+        (src, dst, count) = unsafe { volatile_copy_bulk_aarch64(src, dst, count) };
+    }
+    // SAFETY: `(src, dst, count)` is either the caller's original range or the remaining uncopied
+    // tail subrange returned by `volatile_copy_bulk_aarch64`, so `src` is valid for volatile reads
+    // of `count` bytes of Normal memory, `dst` is valid for writes of `count` bytes of Normal
+    // memory, and the regions do not overlap. `Packed<T>` has alignment 1, and `write_unaligned` /
+    // `ptr::write` on `u8` require alignment 1 and allow uninitialized destination memory.
     unsafe {
         while count >= 8 {
             let v = read_volatile(src as *const Packed<u64>).0;
@@ -94,7 +217,8 @@ pub unsafe fn volatile_copy_from_raw(mut src: *const u8, mut dst: *mut u8, mut c
 /// Copies `count` bytes from private host memory (`src`) into shared/volatile memory (`dst`).
 ///
 /// Uses unaligned non-volatile reads on `src` and volatile writes on `dst` (preventing compiler
-/// elision or duplicate stores to shared memory).
+/// elision or duplicate stores to shared memory). On x86_64 and aarch64, large copies dispatch to
+/// an inline-assembly bulk fast path.
 ///
 /// Intended for shared Normal memory (e.g., guest RAM or shared memory mappings), not Device MMIO
 /// registers that require aligned single-instruction accesses.
@@ -107,9 +231,24 @@ pub unsafe fn volatile_copy_from_raw(mut src: *const u8, mut dst: *mut u8, mut c
 #[inline]
 #[deny(unsafe_op_in_unsafe_fn)]
 pub(crate) unsafe fn volatile_copy_to_raw(mut src: *const u8, mut dst: *mut u8, mut count: usize) {
-    // SAFETY: Caller guarantees `src` is valid for reads of `count` initialized bytes, `dst` is
-    // valid for volatile writes of `count` bytes, and the regions do not overlap.
-    // `read_unaligned` / `ptr::read` on `u8` and `Packed<T>` require alignment 1.
+    #[cfg(all(not(any(kani, miri)), target_arch = "x86_64"))]
+    if count >= BULK_COPY_THRESHOLD {
+        // SAFETY: Trivially matches preconditions.
+        unsafe {
+            volatile_copy_bulk_x86_64(src, dst, count);
+        }
+        return;
+    }
+    #[cfg(all(not(any(kani, miri)), target_arch = "aarch64"))]
+    if count >= BULK_COPY_THRESHOLD {
+        // SAFETY: Trivially matches preconditions.
+        (src, dst, count) = unsafe { volatile_copy_bulk_aarch64(src, dst, count) };
+    }
+    // SAFETY: `(src, dst, count)` is either the caller's original range or the remaining uncopied
+    // tail subrange returned by `volatile_copy_bulk_aarch64`, so `src` is valid for reads of
+    // `count` initialized bytes of Normal memory, `dst` is valid for volatile writes of `count`
+    // bytes of Normal memory, and the regions do not overlap. `read_unaligned` / `ptr::read` on
+    // `u8` and `Packed<T>` require alignment 1.
     unsafe {
         while count >= 8 {
             let v = read_unaligned(src as *const u64);
@@ -816,6 +955,78 @@ mod tests {
                     let mut out_buf = [0x5Au8; 96];
                     // SAFETY: `src_buf` has `count` initialized bytes at `src_off`, `out_buf` is
                     // valid for `count` writes at `dst_off`, and the two stack arrays do not
+                    // overlap.
+                    unsafe {
+                        volatile_copy_to_raw(
+                            src_buf.as_ptr().add(src_off),
+                            out_buf.as_mut_ptr().add(dst_off),
+                            count,
+                        );
+                    }
+                    assert!(out_buf[..dst_off].iter().all(|&b| b == 0x5A));
+                    assert_eq!(&out_buf[dst_off..dst_off + count], &pattern[..count]);
+                    assert!(out_buf[dst_off + count..].iter().all(|&b| b == 0x5A));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn volatile_copy_raw_bulk_sizes_and_alignments() {
+        use std::mem::MaybeUninit;
+
+        const MAX_COUNT: usize = 4097;
+        const BUF_LEN: usize = MAX_COUNT + 16;
+        let pattern: Vec<u8> = (0..MAX_COUNT)
+            .map(|i| {
+                (i.wrapping_mul(37)
+                    .wrapping_add((i >> 8).wrapping_mul(13))
+                    .wrapping_add(7)) as u8
+            })
+            .collect();
+        let sizes = [
+            63, 64, 65, 95, 96, 97, 127, 128, 129, 255, 256, 257, 511, 512, 513, 543, 544, 545,
+            1023, 1024, 1025, 4095, 4096, 4097,
+        ];
+
+        let mut src_buf = vec![0xEEu8; BUF_LEN];
+        let mut dst_buf = vec![MaybeUninit::new(0xA5u8); BUF_LEN];
+        let mut out_buf = vec![0x5Au8; BUF_LEN];
+
+        for &count in &sizes {
+            for src_off in 0..8 {
+                for dst_off in 0..8 {
+                    src_buf.fill(0xEE);
+                    src_buf[src_off..src_off + count].copy_from_slice(&pattern[..count]);
+
+                    dst_buf.fill(MaybeUninit::new(0xA5));
+                    for slot in &mut dst_buf[dst_off..dst_off + count] {
+                        *slot = MaybeUninit::uninit();
+                    }
+
+                    // SAFETY: `src_buf` has `count` initialized bytes at `src_off`, `dst_buf` has
+                    // space for `count` bytes at `dst_off`, and the two heap buffers do not
+                    // overlap.
+                    unsafe {
+                        volatile_copy_from_raw(
+                            src_buf.as_ptr().add(src_off),
+                            dst_buf.as_mut_ptr().add(dst_off) as *mut u8,
+                            count,
+                        );
+                    }
+
+                    // SAFETY: Canaries were initialized to 0xA5 and `[dst_off..dst_off + count]`
+                    // was initialized by `volatile_copy_from_raw`.
+                    let dst_init = unsafe {
+                        std::slice::from_raw_parts(dst_buf.as_ptr() as *const u8, BUF_LEN)
+                    };
+                    assert!(dst_init[..dst_off].iter().all(|&b| b == 0xA5));
+                    assert_eq!(&dst_init[dst_off..dst_off + count], &pattern[..count]);
+                    assert!(dst_init[dst_off + count..].iter().all(|&b| b == 0xA5));
+
+                    out_buf.fill(0x5A);
+                    // SAFETY: `src_buf` has `count` initialized bytes at `src_off`, `out_buf` is
+                    // valid for `count` writes at `dst_off`, and the two heap buffers do not
                     // overlap.
                     unsafe {
                         volatile_copy_to_raw(
