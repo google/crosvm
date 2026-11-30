@@ -1958,6 +1958,11 @@ pub struct RunCommand {
     ///     read_only=BOOL (alias: ro=BOOL) - Expose the shared directory
     ///        read-only, rejecting all mutating FUSE operations with EROFS
     ///        (default: false).
+    ///     policy=(passthrough, restricted) - Security policy profile for
+    ///        the shared directory (default: passthrough). When set to
+    ///        "restricted", only regular files and directories are allowed
+    ///        (symlink, link, mknod, and special-file opens fail with EPERM)
+    ///        and openat2(2) is required without fallback.
     ///     Options uid and gid are useful when the crosvm process
     ///     has no CAP_SETGID/CAP_SETUID but an identity mapping of
     ///     the current user/group between the VM and the host is

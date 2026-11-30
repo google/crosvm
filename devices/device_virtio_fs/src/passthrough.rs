@@ -302,8 +302,8 @@ struct InodeAltKey {
     dev: libc::dev_t,
 }
 
-#[derive(PartialEq, Eq, Debug)]
-enum FileType {
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum FileType {
     Regular,
     Directory,
     Other,
@@ -671,47 +671,29 @@ fn validate_path_component(name: &CStr) -> io::Result<()> {
     Ok(())
 }
 
-/// A safe wrapper around `openat2` with a fallback to `openat64` for backward compatibility.
-///
-/// It attempts to use `openat2` to leverage secure path resolution flags (like `RESOLVE_IN_ROOT`).
-/// If `openat2` is not supported by the kernel (returns `ENOSYS`, e.g. on kernels older than 5.6),
-/// it falls back to standard path resolution using `openat64` to allow operation on older
-/// platforms.
-fn safe_openat2<D: AsRawDescriptor>(
-    dir: &D,
-    name: &CStr,
-    flags: libc::c_int,
-    mode: Option<libc::mode_t>,
-    resolve: u64,
-) -> io::Result<File> {
-    let mut how = open_how {
-        flags: flags as u64,
-        resolve,
-        ..Default::default()
-    };
-    if let Some(m) = mode {
-        how.mode = (m & 0o7777) as u64;
-    }
+/// How many times `create_or_open` tries before it gives up.
+const CREATE_OR_OPEN_ATTEMPTS: usize = 8;
 
-    let res = openat2(dir, name, &how);
-    match res {
-        Ok(file) => Ok(file),
-        Err(e) if e.errno() == libc::ENOSYS => {
-            // Fallback to openat64 if openat2 is not supported.
-            let fd = if let Some(m) = mode {
-                // SAFETY: openat64 doesn't modify any memory and we check the return value.
-                syscall!(unsafe {
-                    libc::openat64(dir.as_raw_descriptor(), name.as_ptr(), flags, m)
-                })
-            } else {
-                // SAFETY: openat64 doesn't modify any memory and we check the return value.
-                syscall!(unsafe { libc::openat64(dir.as_raw_descriptor(), name.as_ptr(), flags) })
-            }?;
-            // SAFETY: safe because we own the fd.
-            Ok(unsafe { File::from_raw_descriptor(fd) })
+/// Emulates an `O_CREAT` open that is made in two steps: `create` creates the file and returns
+/// `None` if the name is taken, and `open_existing` opens the file and returns `None` if there
+/// is no such name.
+///
+/// Both return `None` in one round only if the name was removed in between. An `O_CREAT` open
+/// does not fail with `ENOENT` because of that, so the two steps are tried again. If the name
+/// keeps disappearing, this gives up with `EAGAIN`.
+fn create_or_open<T>(
+    mut create: impl FnMut() -> io::Result<Option<T>>,
+    mut open_existing: impl FnMut() -> io::Result<Option<T>>,
+) -> io::Result<T> {
+    for _ in 0..CREATE_OR_OPEN_ATTEMPTS {
+        if let Some(file) = create()? {
+            return Ok(file);
         }
-        Err(e) => Err(e.into()),
+        if let Some(file) = open_existing()? {
+            return Ok(file);
+        }
     }
+    Err(io::Error::from_raw_os_error(libc::EAGAIN))
 }
 
 #[cfg(feature = "arc_quota")]
@@ -1190,6 +1172,7 @@ impl PassthroughFs {
     /// which can differ from `flags` when writeback caching is enabled.
     fn open_inode(&self, inode: &InodeData, flags: i32) -> io::Result<OpenedFile> {
         self.policy.check_open_flags(flags)?;
+        self.policy.check_inode_usable(inode.filetype)?;
         // handle writeback caching cases
         let flags = self.update_open_flags(flags);
 
@@ -1294,8 +1277,113 @@ impl PassthroughFs {
         cache.exists_in_cache(parent, name)
     }
 
+    /// Opens `name` relative to `dir` using `openat2(2)` with `resolve` flags.
+    ///
+    /// When `!self.policy.require_openat2()` and the host kernel does not support `openat2`
+    /// (`ENOSYS`, e.g. kernels older than 5.6), falls back to `openat64`.
+    fn open_relative<D: AsRawDescriptor>(
+        &self,
+        dir: &D,
+        name: &CStr,
+        flags: libc::c_int,
+        mode: Option<libc::mode_t>,
+        resolve: u64,
+    ) -> io::Result<File> {
+        let mut how = open_how {
+            flags: flags as u64,
+            resolve,
+            ..Default::default()
+        };
+        if let Some(m) = mode {
+            how.mode = (m & 0o7777) as u64;
+        }
+
+        match openat2(dir, name, &how) {
+            Ok(file) => Ok(file),
+            Err(e) if e.errno() == libc::ENOSYS && !self.policy.require_openat2() => {
+                // Fallback to openat64 if openat2 is not supported.
+                let fd = if let Some(m) = mode {
+                    // SAFETY: openat64 doesn't modify any memory and we check the return value.
+                    syscall!(unsafe {
+                        libc::openat64(dir.as_raw_descriptor(), name.as_ptr(), flags, m)
+                    })
+                } else {
+                    // SAFETY: openat64 doesn't modify any memory and we check the return value.
+                    syscall!(unsafe {
+                        libc::openat64(dir.as_raw_descriptor(), name.as_ptr(), flags)
+                    })
+                }?;
+                // SAFETY: safe because we own the fd.
+                Ok(unsafe { File::from_raw_descriptor(fd) })
+            }
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    /// Opens `name` in `parent` with `flags`, which contain `O_CREAT` but not `O_EXCL`, without
+    /// opening anything but a regular file.
+    ///
+    /// A plain `O_CREAT` open opens whatever already has the name, and opening a FIFO or a socket
+    /// has side effects. So the file is created with `O_EXCL`, and if the name exists it is
+    /// opened with `open_existing_regular`.
+    fn create_or_open_regular(
+        &self,
+        parent: &InodeData,
+        name: &CStr,
+        flags: libc::c_int,
+        mode: libc::mode_t,
+        resolve: u64,
+    ) -> io::Result<(File, libc::stat64)> {
+        create_or_open(
+            || match self.open_relative(parent, name, flags | libc::O_EXCL, Some(mode), resolve) {
+                Ok(file) => {
+                    let st = stat(&file)?;
+                    Ok(Some((file, st)))
+                }
+                Err(e) if e.raw_os_error() == Some(libc::EEXIST) => Ok(None),
+                Err(e) => Err(e),
+            },
+            || self.open_existing_regular(parent, name, flags & !libc::O_CREAT, resolve),
+        )
+    }
+
+    /// Opens `name` in `parent` with `flags` if it is a regular file. Returns `None` if there is
+    /// no such name.
+    ///
+    /// The name is opened with `O_PATH`, which has no side effects, and that descriptor is
+    /// reopened once its type is known. So the file that is checked is the file that is opened,
+    /// even if the name is replaced in the meantime.
+    fn open_existing_regular(
+        &self,
+        parent: &InodeData,
+        name: &CStr,
+        flags: libc::c_int,
+        resolve: u64,
+    ) -> io::Result<Option<(File, libc::stat64)>> {
+        let path_file = match self.open_relative(
+            parent,
+            name,
+            libc::O_PATH | libc::O_CLOEXEC | libc::O_NOFOLLOW,
+            None,
+            resolve,
+        ) {
+            Ok(file) => file,
+            Err(e) if e.raw_os_error() == Some(libc::ENOENT) => return Ok(None),
+            Err(e) => return Err(e),
+        };
+        let st = stat(&path_file)?;
+        match st.st_mode & libc::S_IFMT {
+            libc::S_IFLNK => return Err(io::Error::from_raw_os_error(libc::ELOOP)),
+            libc::S_IFDIR => return Err(io::Error::from_raw_os_error(libc::EISDIR)),
+            _ => self.policy.check_inode_usable(st.st_mode.into())?,
+        }
+        let file = self.open_fd(path_file.as_raw_descriptor(), flags)?;
+        let st = stat(&file)?;
+        Ok(Some((file, st)))
+    }
+
     fn do_lookup(&self, parent: &InodeData, name: &CStr) -> io::Result<Entry> {
-        let path_file = safe_openat2(
+        let path_file = self.open_relative(
             parent,
             name,
             libc::O_PATH | libc::O_CLOEXEC | libc::O_NOFOLLOW,
@@ -2439,6 +2527,8 @@ impl FileSystem for PassthroughFs {
             opts |= FsOptions::SECURITY_CONTEXT;
         }
 
+        let capable = self.policy.filter_fs_options(capable);
+
         if self.cfg.posix_acl {
             opts |= FsOptions::POSIX_ACL;
         }
@@ -2796,24 +2886,28 @@ impl FileSystem for PassthroughFs {
         let create_flags = (flags | libc::O_CREAT | libc::O_CLOEXEC | libc::O_NOFOLLOW)
             & !(libc::O_DIRECT | libc::O_PATH);
 
-        let file = {
+        let (file, st) = {
             let _scoped_umask = ScopedUmask::new(umask);
             let casefold_cache = self.lock_casefold_lookup_caches();
 
-            let file = safe_openat2(
-                &data,
-                name,
-                create_flags,
-                Some(mode),
-                RESOLVE_IN_ROOT | RESOLVE_NO_MAGICLINKS,
-            )?;
+            let resolve = RESOLVE_IN_ROOT | RESOLVE_NO_MAGICLINKS | RESOLVE_NO_SYMLINKS;
+            let (file, st) = if !self.policy.allow_special_files()
+                && (create_flags & libc::O_EXCL) == 0
+            {
+                self.create_or_open_regular(&data, name, create_flags, mode, resolve)?
+            } else {
+                let file = self.open_relative(&data, name, create_flags, Some(mode), resolve)?;
+                let st = stat(&file)?;
+                self.policy.check_inode_usable(st.st_mode.into())?;
+                (file, st)
+            };
+
             if let Some(mut c) = casefold_cache {
                 c.insert(parent, name);
             }
-            file
+            (file, st)
         };
 
-        let st = stat(&file)?;
         let entry = self.add_entry(file, st, create_flags, path);
 
         let (handle, opts) = if self.zero_message_open.load(Ordering::Relaxed) {
@@ -2965,6 +3059,7 @@ impl FileSystem for PassthroughFs {
     ) -> io::Result<(libc::stat64, Duration)> {
         let _trace = fs_trace!(self.tag, "setattr", inode, handle);
         let inode_data = self.find_inode(inode)?;
+        self.policy.check_inode_usable(inode_data.filetype)?;
 
         enum Data<'a> {
             Handle(MutexGuard<'a, OpenedFile>),
@@ -3135,6 +3230,7 @@ impl FileSystem for PassthroughFs {
             umask,
             security_ctx
         );
+        self.policy.check_special_node_creation()?;
         let data = self.find_inode(parent)?;
         self.authorize_write_path(&data.path, name)?;
 
@@ -3181,6 +3277,7 @@ impl FileSystem for PassthroughFs {
         newname: &CStr,
     ) -> io::Result<Entry> {
         let _trace = fs_trace!(self.tag, "link", inode, newparent, newname);
+        self.policy.check_special_node_creation()?;
         let data = self.find_inode(inode)?;
         let new_inode = self.find_inode(newparent)?;
         self.authorize_write_path(&new_inode.path, newname)?;
@@ -3217,6 +3314,7 @@ impl FileSystem for PassthroughFs {
         security_ctx: Option<&CStr>,
     ) -> io::Result<Entry> {
         let _trace = fs_trace!(self.tag, "symlink", parent, linkname, name, security_ctx);
+        self.policy.check_special_node_creation()?;
         let data = self.find_inode(parent)?;
         self.authorize_write_path(&data.path, name)?;
 
@@ -3251,6 +3349,7 @@ impl FileSystem for PassthroughFs {
     fn readlink(&self, _ctx: Context, inode: Inode) -> io::Result<Vec<u8>> {
         let _trace = fs_trace!(self.tag, "readlink", inode);
         let data = self.find_inode(inode)?;
+        self.policy.check_inode_usable(data.filetype)?;
 
         let mut buf = vec![0; libc::PATH_MAX as usize];
 
@@ -3406,6 +3505,7 @@ impl FileSystem for PassthroughFs {
         }
 
         let data = self.find_inode(inode)?;
+        self.policy.check_inode_usable(data.filetype)?;
         let name = self.rewrite_xattr_name(name);
 
         #[cfg(feature = "arc_quota")]
@@ -3473,6 +3573,7 @@ impl FileSystem for PassthroughFs {
         }
 
         let data = self.find_inode(inode)?;
+        self.policy.check_inode_usable(data.filetype)?;
         let name = self.rewrite_xattr_name(name);
         let mut buf = vec![0u8; size as usize];
 
@@ -3493,6 +3594,7 @@ impl FileSystem for PassthroughFs {
     fn listxattr(&self, _ctx: Context, inode: Inode, size: u32) -> io::Result<ListxattrReply> {
         let _trace = fs_trace!(self.tag, "listxattr", inode, size);
         let data = self.find_inode(inode)?;
+        self.policy.check_inode_usable(data.filetype)?;
 
         let mut buf = vec![0u8; size as usize];
 
@@ -3546,6 +3648,7 @@ impl FileSystem for PassthroughFs {
         }
 
         let data = self.find_inode(inode)?;
+        self.policy.check_inode_usable(data.filetype)?;
         let name = self.rewrite_xattr_name(name);
 
         let file = data.file.lock();
@@ -3917,13 +4020,13 @@ impl FileSystem for PassthroughFs {
         // SAFETY: checked res is not error before
         let entry = res.unwrap();
 
-        if entry.attr.st_mode & libc::S_IFMT == libc::S_IFLNK {
-            return Ok((entry, None, OpenOptions::empty()));
-        }
-
         if (flags as i32 & (libc::O_CREAT | libc::O_EXCL)) == (libc::O_CREAT | libc::O_EXCL) {
             self.forget(ctx, entry.inode, 1);
             return Err(eexist());
+        }
+
+        if entry.attr.st_mode & libc::S_IFMT == libc::S_IFLNK && self.policy.allow_special_files() {
+            return Ok((entry, None, OpenOptions::empty()));
         }
 
         let (handler, opts) = if self.zero_message_open.load(Ordering::Relaxed) {

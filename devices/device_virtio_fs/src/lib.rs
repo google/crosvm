@@ -34,6 +34,7 @@ use base::Tube;
 use base::WorkerThread;
 pub use config::CachePolicy;
 pub use config::Config;
+pub use config::SharePolicy;
 use data_model::Le32;
 use devices::virtio::copy_config;
 use devices::virtio::device_constants::fs::FS_MAX_TAG_LEN;

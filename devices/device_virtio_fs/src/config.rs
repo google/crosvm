@@ -40,6 +40,19 @@ pub enum CachePolicy {
     Always,
 }
 
+/// Security policy profile for a shared directory.
+#[derive(Debug, Clone, Copy, Default, Eq, PartialEq, Serialize, Deserialize, FromKeyValues)]
+#[serde(rename_all = "kebab-case")]
+pub enum SharePolicy {
+    /// Default passthrough behavior.
+    #[default]
+    Passthrough,
+
+    /// Allow only regular files and directories; reject symlink, hard-link, and special-node
+    /// creation and special-file opens with `EPERM`, and require `openat2(2)` without fallback.
+    Restricted,
+}
+
 const fn config_default_timeout() -> Duration {
     Duration::from_secs(5)
 }
@@ -361,6 +374,12 @@ pub struct Config {
     /// The default value for this option is `false`.
     #[serde(default, alias = "ro")]
     pub read_only: bool,
+
+    /// Security policy profile applied to the shared directory. See `SharePolicy` for details.
+    ///
+    /// The default value for this option is `SharePolicy::Passthrough`.
+    #[serde(default)]
+    pub policy: SharePolicy,
 }
 
 impl Default for Config {
@@ -384,6 +403,7 @@ impl Default for Config {
             #[cfg(any(target_os = "android", target_os = "linux"))]
             unmap_guest_memory_on_fork: false,
             read_only: false,
+            policy: SharePolicy::default(),
         }
     }
 }
@@ -398,6 +418,7 @@ mod policy_config_tests {
     fn test_read_only_config_parsing() {
         let cfg: Config = from_key_values("").unwrap();
         assert!(!cfg.read_only);
+        assert_eq!(cfg.policy, SharePolicy::Passthrough);
 
         let cfg: Config = from_key_values("read_only=true").unwrap();
         assert!(cfg.read_only);
@@ -407,6 +428,22 @@ mod policy_config_tests {
 
         let cfg: Config = from_key_values("ro").unwrap();
         assert!(cfg.read_only);
+    }
+
+    #[test]
+    fn test_share_policy_config_parsing() {
+        let cfg: Config = from_key_values("policy=passthrough").unwrap();
+        assert_eq!(cfg.policy, SharePolicy::Passthrough);
+
+        let cfg: Config = from_key_values("policy=restricted").unwrap();
+        assert_eq!(cfg.policy, SharePolicy::Restricted);
+        assert!(!cfg.read_only);
+
+        let cfg: Config = from_key_values("read_only=true,policy=restricted").unwrap();
+        assert!(cfg.read_only);
+        assert_eq!(cfg.policy, SharePolicy::Restricted);
+
+        assert!(from_key_values::<Config>("policy=invalid").is_err());
     }
 }
 
