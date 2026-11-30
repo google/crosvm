@@ -48,4 +48,9 @@ chromeos {
   }
 }
 
-agentic_review {}
+agentic_review {
+  capability_groups {
+    review_capability_skills: ".agents/skills/crosvm-code-review/SKILL.md"
+    path_expression_exclusion: "(third_party|vendor)/.*"
+  }
+}
