@@ -47,3 +47,5 @@ chromeos {
     }
   }
 }
+
+agentic_review {}
