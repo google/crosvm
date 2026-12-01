@@ -793,6 +793,7 @@ impl GuestMemory {
     /// #   Ok(())
     /// # }
     /// ```
+    #[inline]
     pub fn get_slice_at_addr(&self, addr: GuestAddress, len: usize) -> Result<VolatileSlice> {
         self.regions
             .iter()

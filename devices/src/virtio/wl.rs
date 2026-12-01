@@ -1424,7 +1424,11 @@ impl WlState {
         for vfd_id in send_vfd_ids.iter_mut().take(vfd_count) {
             *vfd_id = if foreign_id {
                 if self.use_send_vfd_v2 {
-                    reader.read_obj().map_err(WlError::ParseDesc)?
+                    // `CtrlVfdSendVfdV2` has padding, so it is not `IntoBytes` and cannot be read
+                    // with `read_obj` directly.
+                    let bytes: [u8; size_of::<CtrlVfdSendVfdV2>()] =
+                        reader.read_obj().map_err(WlError::ParseDesc)?;
+                    zerocopy::transmute!(bytes)
                 } else {
                     let vfd: CtrlVfdSendVfd = reader.read_obj().map_err(WlError::ParseDesc)?;
                     CtrlVfdSendVfdV2 {

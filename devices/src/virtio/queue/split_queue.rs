@@ -4,7 +4,6 @@
 
 use std::num::Wrapping;
 use std::sync::atomic::fence;
-use std::sync::atomic::AtomicU16;
 use std::sync::atomic::Ordering;
 
 use anyhow::bail;
@@ -294,25 +293,22 @@ impl SplitQueue {
     /// Call `pop_peeked` to remove the returned descriptor chain from the queue.
     pub fn peek(&mut self) -> Option<DescriptorChain> {
         // Get a `VolatileSlice` covering the `struct virtq_avail` fixed header (`flags` and `idx`)
-        // and variable-length `ring`. This ensures that the raw pointers generated below point into
-        // valid `GuestMemory` regions.
+        // and variable-length `ring` so the accesses below stay within `GuestMemory`.
         let avail_ring_size = 2 * size_of::<u16>() + (size_of::<u16>() * usize::from(self.size));
         let avail_ring_vslice = self
             .mem
             .get_slice_at_addr(self.avail_ring, avail_ring_size)
             .unwrap();
 
-        // SAFETY: offset of `virtq_avail.idx` (2) is always within the `VolatileSlice` bounds.
-        let avail_index_ptr = unsafe { avail_ring_vslice.as_mut_ptr().add(2) } as *mut u16;
-        // SAFETY: `GuestMemory::get_slice_at_addr()` returns a valid `VolatileSlice`, and
-        // `avail_index_ptr` is a valid `*mut u16` contained within that slice.
-        let avail_index_atomic = unsafe { AtomicU16::from_ptr(avail_index_ptr) };
-
         // Check if the driver has published any new descriptors beyond `self.next_avail`. This uses
         // a `Relaxed` load because we do not need a memory barrier if there are no new descriptors.
         // If the ring is not empty, the `fence()` below will provide the necessary ordering,
         // pairing with the write memory barrier in the driver.
-        let avail_index: u16 = avail_index_atomic.load(Ordering::Relaxed);
+        // `new` validated `avail_ring` alignment (2) and size, so `idx` at offset 2 is in bounds
+        // and aligned.
+        let avail_index: u16 = avail_ring_vslice
+            .load_atomic_u16(2, Ordering::Relaxed)
+            .expect("avail_ring.idx is in bounds and aligned");
         let next_avail = self.next_avail;
         if next_avail.0 == avail_index {
             return None;
@@ -326,11 +322,10 @@ impl SplitQueue {
         // Calculate the offset of `ring[next_avail % size]` within `struct virtq_avail`.
         let ring_offset = 4 + (usize::from(self.wrap_queue_index(next_avail)) * 2);
         debug_assert!(ring_offset + size_of::<u16>() <= avail_ring_size);
-        // SAFETY: The available ring index was wrapped to fall within the queue size above, so
-        // `ring_offset` is always in bounds.
-        let ring_ptr = unsafe { avail_ring_vslice.as_ptr().add(ring_offset) } as *const u16;
-        // SAFETY: `ring_ptr` is a valid `*const u16` within `avail_ring_vslice`.
-        let descriptor_index: u16 = unsafe { std::ptr::read_volatile(ring_ptr) };
+        // `wrap_queue_index` keeps `ring_offset` in bounds.
+        let descriptor_index: u16 = avail_ring_vslice
+            .read_obj(ring_offset)
+            .expect("avail_ring entry is in bounds");
 
         let chain = SplitDescriptorChain::new(self.desc_table, self.size, descriptor_index);
         DescriptorChain::new(chain, &self.mem, descriptor_index)
@@ -388,23 +383,13 @@ impl SplitQueue {
         desc_chains: impl IntoIterator<Item = (DescriptorChain, u32)>,
     ) {
         // Get a `VolatileSlice` covering the `struct virtq_used` fixed header (`flags` and `idx`)
-        // and variable-length `ring`. This ensures that the raw pointers generated below point into
-        // valid `GuestMemory` regions.
+        // and variable-length `ring` so the accesses below stay within `GuestMemory`.
         let used_ring_size =
             2 * size_of::<u16>() + (size_of::<virtq_used_elem>() * usize::from(self.size));
         let used_ring_vslice = self
             .mem
             .get_slice_at_addr(self.used_ring, used_ring_size)
             .unwrap();
-
-        // SAFETY: `elems_ptr` is always a valid pointer due to `used_ring_vslice()`.
-        let elems_ptr = unsafe { used_ring_vslice.as_mut_ptr().add(4) } as *mut virtq_used_elem;
-
-        // SAFETY: `used_index_ptr` is always a valid pointer due to `used_ring_vslice()`.
-        let used_index_ptr = unsafe { used_ring_vslice.as_mut_ptr().add(2) } as *mut u16;
-
-        // SAFETY: `used_index_ptr` is always a valid pointer
-        let used_index_atomic = unsafe { AtomicU16::from_ptr(used_index_ptr) };
 
         let mut next_used = self.next_used;
         for (desc_chain, len) in desc_chains {
@@ -414,21 +399,29 @@ impl SplitQueue {
             let len = Le32::from(len);
 
             let wrapped_index = usize::from(self.wrap_queue_index(next_used));
-            // SAFETY: `wrapped_index` is always in bounds due to `wrap_queue_index()`.
-            let elem_ptr = unsafe { elems_ptr.add(wrapped_index) };
-
-            // SAFETY: `elem_ptr` is always a valid pointer
-            unsafe {
-                std::ptr::write_volatile(std::ptr::addr_of_mut!((*elem_ptr).id), id);
-                std::ptr::write_volatile(std::ptr::addr_of_mut!((*elem_ptr).len), len);
-            };
+            let elem_offset = 4 + wrapped_index * size_of::<virtq_used_elem>();
+            // `new` validated `used_ring` size, and `wrap_queue_index` keeps `elem_offset` in
+            // bounds.
+            used_ring_vslice
+                .write_obj(id, elem_offset + std::mem::offset_of!(virtq_used_elem, id))
+                .expect("used_ring element id is in bounds");
+            used_ring_vslice
+                .write_obj(
+                    len,
+                    elem_offset + std::mem::offset_of!(virtq_used_elem, len),
+                )
+                .expect("used_ring element len is in bounds");
 
             next_used += Wrapping(1);
         }
 
         if next_used != self.next_used {
             fence(Ordering::Release);
-            used_index_atomic.store(next_used.0, Ordering::Relaxed);
+            // `new` validated `used_ring` alignment (4) and size, so `idx` at offset 2 is in
+            // bounds and 2-byte aligned.
+            used_ring_vslice
+                .store_atomic_u16(next_used.0, 2, Ordering::Relaxed)
+                .expect("used_ring.idx is in bounds and aligned");
             self.next_used = next_used;
         }
     }
@@ -956,5 +949,51 @@ mod tests {
         // At this moment driver has finished all the previous interrupts, so it
         // should inject interrupt again.
         assert_eq!(queue.trigger_interrupt(), true);
+    }
+
+    #[test]
+    fn peek_and_add_used_four_byte_aligned() {
+        let mem = GuestMemory::new(&[(GuestAddress(0), GUEST_MEMORY_SIZE)]).unwrap();
+        let used_offset = USED_OFFSET + 4;
+        let desc_index = 3u16;
+        let desc = Desc {
+            addr: Le64::from(BUFFER_OFFSET),
+            len: Le32::from(BUFFER_LEN),
+            flags: Le16::from(0u16),
+            next: Le16::from(0u16),
+        };
+        let desc_offset = DESC_OFFSET + u64::from(desc_index) * size_of::<Desc>() as u64;
+        mem.write_obj_at_addr(desc, GuestAddress(desc_offset))
+            .unwrap();
+
+        let mut avail = Avail {
+            idx: Le16::from(1),
+            ..Default::default()
+        };
+        avail.ring[0] = Le16::from(desc_index);
+        mem.write_obj_at_addr(avail, GuestAddress(AVAIL_OFFSET))
+            .unwrap();
+        mem.write_obj_at_addr(Used::default(), GuestAddress(used_offset))
+            .unwrap();
+
+        let mut config = QueueConfig::new(QUEUE_SIZE as u16, 0);
+        config.set_desc_table(GuestAddress(DESC_OFFSET));
+        config.set_avail_ring(GuestAddress(AVAIL_OFFSET));
+        config.set_used_ring(GuestAddress(used_offset));
+        config.set_ready(true);
+
+        let mut queue = config
+            .activate(&mem, Event::new().unwrap(), Interrupt::new_for_test())
+            .unwrap();
+        let chain = queue.pop().unwrap();
+        assert_eq!(chain.index(), desc_index);
+        queue.add_used_with_bytes_written(chain, 128);
+
+        let used: Used = mem.read_obj_from_addr(GuestAddress(used_offset)).unwrap();
+        let idx: u16 = used.idx.into();
+        let elem = used.used_elem_ring[0];
+        assert_eq!(idx, 1);
+        assert_eq!(elem.id, u32::from(desc_index));
+        assert_eq!(elem.len, 128u32);
     }
 }

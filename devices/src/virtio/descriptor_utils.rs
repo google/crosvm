@@ -8,11 +8,9 @@ use std::io::Write;
 use std::iter::FromIterator;
 use std::marker::PhantomData;
 use std::mem::size_of;
-use std::mem::MaybeUninit;
 use std::sync::Arc;
 
 use anyhow::Context;
-use base::volatile_copy_from_raw;
 use base::FileReadWriteAtVolatile;
 use base::FileReadWriteVolatile;
 use base::VolatileSlice;
@@ -179,12 +177,12 @@ pub struct Reader {
 }
 
 /// An iterator over `FromBytes` objects on readable descriptors in the descriptor chain.
-pub struct ReaderIterator<'a, T: FromBytes> {
+pub struct ReaderIterator<'a, T: FromBytes + IntoBytes> {
     reader: &'a mut Reader,
     phantom: PhantomData<T>,
 }
 
-impl<T: FromBytes> Iterator for ReaderIterator<'_, T> {
+impl<T: FromBytes + IntoBytes> Iterator for ReaderIterator<'_, T> {
     type Item = io::Result<T>;
 
     fn next(&mut self) -> Option<io::Result<T>> {
@@ -209,30 +207,18 @@ impl Reader {
     }
 
     /// Reads an object from the descriptor chain buffer without consuming it.
-    pub fn peek_obj<T: FromBytes>(&self) -> io::Result<T> {
-        let mut obj = MaybeUninit::uninit();
-
-        // SAFETY: `obj` is a stack allocation valid for writes of `size_of::<T>()` bytes and
-        // cannot overlap guest memory in `self.mem`.
-        let copied = unsafe {
-            copy_regions_to_mut_ptr(
-                &self.mem,
-                self.get_remaining_regions(),
-                obj.as_mut_ptr() as *mut u8,
-                size_of::<T>(),
-            )?
-        };
+    pub fn peek_obj<T: FromBytes + IntoBytes>(&self) -> io::Result<T> {
+        let mut obj = T::new_zeroed();
+        let copied =
+            copy_regions_to_slice(&self.mem, self.get_remaining_regions(), obj.as_mut_bytes())?;
         if copied != size_of::<T>() {
             return Err(io::Error::from(io::ErrorKind::UnexpectedEof));
         }
-
-        // SAFETY: `FromBytes` guarantees any set of initialized bytes is a valid value for `T`, and
-        // we initialized all bytes in `obj` in the copy above.
-        Ok(unsafe { obj.assume_init() })
+        Ok(obj)
     }
 
     /// Reads and consumes an object from the descriptor chain buffer.
-    pub fn read_obj<T: FromBytes>(&mut self) -> io::Result<T> {
+    pub fn read_obj<T: FromBytes + IntoBytes>(&mut self) -> io::Result<T> {
         let obj = self.peek_obj::<T>()?;
         self.consume(size_of::<T>());
         Ok(obj)
@@ -241,14 +227,14 @@ impl Reader {
     /// Reads objects by consuming all the remaining data in the descriptor chain buffer and returns
     /// them as a collection. Returns an error if the size of the remaining data is indivisible by
     /// the size of an object of type `T`.
-    pub fn collect<C: FromIterator<io::Result<T>>, T: FromBytes>(&mut self) -> C {
+    pub fn collect<C: FromIterator<io::Result<T>>, T: FromBytes + IntoBytes>(&mut self) -> C {
         self.iter().collect()
     }
 
     /// Creates an iterator for sequentially reading `FromBytes` objects from the `Reader`.
     /// Unlike `collect`, this doesn't consume all the remaining data in the `Reader` and
     /// doesn't require the objects to be stored in a separate collection.
-    pub fn iter<T: FromBytes>(&mut self) -> ReaderIterator<T> {
+    pub fn iter<T: FromBytes + IntoBytes>(&mut self) -> ReaderIterator<T> {
         ReaderIterator {
             reader: self,
             phantom: PhantomData,
@@ -456,44 +442,28 @@ impl Reader {
     }
 }
 
-/// Copy up to `size` bytes from `src` into `dst`.
+/// Copy up to `dst.len()` bytes from `src` into `dst`.
 ///
 /// Returns the total number of bytes copied.
-///
-/// # Safety
-///
-/// * `dst` must be valid for writes of `size` bytes within a single allocation.
-/// * `[dst, dst + size)` must not overlap any region in `mem`.
-///
-/// After the function returns, it is only safe to assume that the number of bytes indicated by the
-/// return value (which may be less than the requested `size`) have been initialized. Bytes beyond
-/// that point are not initialized by this function.
-#[deny(unsafe_op_in_unsafe_fn)]
-unsafe fn copy_regions_to_mut_ptr(
+fn copy_regions_to_slice(
     mem: &GuestMemory,
     src: MemRegionIter,
-    dst: *mut u8,
-    size: usize,
+    dst: &mut [u8],
 ) -> io::Result<usize> {
     let mut copied = 0;
     for src_region in src {
-        if copied >= size {
+        if copied >= dst.len() {
             break;
         }
 
-        let remaining = size - copied;
+        let remaining = dst.len() - copied;
         let count = cmp::min(remaining, src_region.len);
 
         let vslice = mem
             .get_slice_at_addr(GuestAddress(src_region.offset), count)
             .map_err(|_e| io::Error::from(io::ErrorKind::InvalidData))?;
 
-        // SAFETY: `get_slice_at_addr()` verified that `vslice` points to `count` valid guest
-        // bytes, `copied + count <= size` stays within `dst`, and the caller guarantees that `dst`
-        // does not overlap `mem`.
-        unsafe {
-            volatile_copy_from_raw(vslice.as_ptr(), dst.add(copied), count);
-        }
+        vslice.copy_to(&mut dst[copied..copied + count]);
 
         copied += count;
     }
@@ -503,16 +473,7 @@ unsafe fn copy_regions_to_mut_ptr(
 
 impl io::Read for Reader {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        // SAFETY: `buf` is valid for writes of `buf.len()` bytes and, as a host `&mut [u8]` slice,
-        // cannot overlap guest memory mappings in `self.mem`.
-        let total = unsafe {
-            copy_regions_to_mut_ptr(
-                &self.mem,
-                self.regions.get_remaining_regions(),
-                buf.as_mut_ptr(),
-                buf.len(),
-            )?
-        };
+        let total = copy_regions_to_slice(&self.mem, self.regions.get_remaining_regions(), buf)?;
         self.regions.consume(total);
         Ok(total)
     }
@@ -1660,6 +1621,50 @@ mod tests {
         reader
             .peek_obj::<Le16>()
             .expect_err("peek_obj past end of chain");
+    }
+
+    #[test]
+    fn reader_peek_obj_large_and_zst() {
+        use DescriptorType::*;
+
+        let memory = GuestMemory::new(&[(GuestAddress(0x0), 0x10000)]).unwrap();
+        let expected: [u8; 96] = std::array::from_fn(|i| (i * 13 + 7) as u8);
+        memory
+            .write_all_at_addr(&expected[..40], GuestAddress(0x100))
+            .unwrap();
+        memory
+            .write_all_at_addr(&expected[40..], GuestAddress(0x200))
+            .unwrap();
+
+        let mut chain = create_descriptor_chain(
+            &memory,
+            GuestAddress(0x0),
+            GuestAddress(0x100),
+            vec![(Readable, 40), (Readable, 56)],
+            0x100 - 40,
+        )
+        .expect("create_descriptor_chain failed");
+        let reader = &mut chain.reader;
+
+        // ZST peek succeeds at any point without consuming bytes.
+        reader.peek_obj::<()>().unwrap();
+        assert_eq!(reader.available_bytes(), 96);
+
+        // Object larger than a single region spans multiple regions.
+        let peeked = reader.peek_obj::<[u8; 96]>().unwrap();
+        assert_eq!(peeked, expected);
+        assert_eq!(reader.available_bytes(), 96);
+
+        let read = reader.read_obj::<[u8; 96]>().unwrap();
+        assert_eq!(read, expected);
+        assert_eq!(reader.available_bytes(), 0);
+
+        // ZST peek at EOF still succeeds, while non-empty object returns UnexpectedEof.
+        reader.peek_obj::<()>().unwrap();
+        assert_eq!(
+            reader.peek_obj::<[u8; 96]>().unwrap_err().kind(),
+            io::ErrorKind::UnexpectedEof
+        );
     }
 
     #[test]

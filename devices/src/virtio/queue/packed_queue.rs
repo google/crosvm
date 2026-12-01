@@ -6,7 +6,6 @@
 
 use std::num::Wrapping;
 use std::sync::atomic::fence;
-use std::sync::atomic::AtomicU16;
 use std::sync::atomic::Ordering;
 
 use anyhow::bail;
@@ -14,6 +13,8 @@ use anyhow::Result;
 use base::error;
 use base::warn;
 use base::Event;
+use data_model::Le16;
+use data_model::Le32;
 use serde::Deserialize;
 use serde::Serialize;
 use snapshot::AnySnapshot;
@@ -299,16 +300,14 @@ impl PackedQueue {
         &mut self,
         desc_chains: impl IntoIterator<Item = (DescriptorChain, u32)>,
     ) {
-        // Get a `VolatileSlice` covering the descriptor table. This ensures that the raw pointers
-        // generated below point into valid `GuestMemory` regions.
+        // Get a `VolatileSlice` covering the descriptor table so the accesses below stay within
+        // `GuestMemory`.
         let desc_table_size = size_of::<PackedDesc>() * usize::from(self.size);
         // This unwrap cannot fail since `new` checked this table is in `self.mem`.
         let desc_table_vslice = self
             .mem
             .get_slice_at_addr(self.desc_table, desc_table_size)
             .unwrap();
-
-        let desc_table_ptr = desc_table_vslice.as_mut_ptr() as *mut PackedDesc;
 
         for (desc_chain, len) in desc_chains {
             debug_assert!(desc_chain.index() < self.size);
@@ -327,24 +326,36 @@ impl PackedQueue {
                 flags |= VIRTQ_DESC_F_WRITE;
             }
 
-            // SAFETY: `desc_ptr` is always a valid pointer
-            let desc_ptr = unsafe { desc_table_ptr.add(usize::from(self.use_index.index.0)) };
+            let desc_offset = usize::from(self.use_index.index.0) * size_of::<PackedDesc>();
 
-            // SAFETY: `desc_ptr` is always a valid pointer
-            unsafe {
-                std::ptr::write_volatile(std::ptr::addr_of_mut!((*desc_ptr).len), len.into());
-                std::ptr::write_volatile(std::ptr::addr_of_mut!((*desc_ptr).id), chain_id.into());
-            }
+            // `new` validated `desc_table` size, and `add_index` keeps `use_index.index < size`,
+            // so `len` and `id` offsets are in bounds.
+            desc_table_vslice
+                .write_obj(
+                    Le32::from(len),
+                    desc_offset + std::mem::offset_of!(PackedDesc, len),
+                )
+                .expect("packed desc len is in bounds");
+            desc_table_vslice
+                .write_obj(
+                    Le16::from(chain_id),
+                    desc_offset + std::mem::offset_of!(PackedDesc, id),
+                )
+                .expect("packed desc id is in bounds");
 
             // Writing to flags should come at the very end to avoid showing the
             // driver fragmented descriptor data
             fence(Ordering::Release);
 
-            // SAFETY: `desc_ptr` is always a valid pointer
-            let desc_flags_atomic = unsafe {
-                AtomicU16::from_ptr(std::ptr::addr_of_mut!((*desc_ptr).flags) as *mut u16)
-            };
-            desc_flags_atomic.store(u16::to_le(flags), Ordering::Relaxed);
+            // `new` validated `desc_table` alignment (16), so `flags` at offset 14 is in bounds
+            // and 2-byte aligned.
+            desc_table_vslice
+                .store_atomic_u16(
+                    u16::to_le(flags),
+                    desc_offset + std::mem::offset_of!(PackedDesc, flags),
+                    Ordering::Relaxed,
+                )
+                .expect("packed desc flags is in bounds and aligned");
 
             self.use_index.add_index(desc_chain.count, self.size());
         }
@@ -422,8 +433,6 @@ impl PackedQueue {
 
 #[cfg(test)]
 mod tests {
-    use data_model::Le16;
-    use data_model::Le32;
     use data_model::Le64;
     use virtio_sys::virtio_config::VIRTIO_F_RING_PACKED;
 
@@ -617,6 +626,26 @@ mod tests {
         assert!(
             msg.contains("descriptor table is not in guest memory"),
             "{msg}"
+        );
+    }
+
+    #[test]
+    fn add_used_writes_len_id_and_flags() {
+        let mem = GuestMemory::new(&[(GuestAddress(0), GUEST_MEMORY_SIZE)]).unwrap();
+        let mut queue = setup_packed_queue(&mem);
+
+        write_desc(&mem, 1, VIRTQ_DESC_F_WRITE, true);
+        write_desc(&mem, 0, VIRTQ_DESC_F_NEXT, true);
+        let chain = queue.peek().unwrap();
+        queue.pop_peeked(&chain);
+        queue.add_used_with_bytes_written_batch([(chain, 256)]);
+
+        let desc: PackedDesc = mem.read_obj_from_addr(GuestAddress(DESC_OFFSET)).unwrap();
+        assert_eq!(desc.len(), 256);
+        assert_eq!(desc.id(), 1);
+        assert_eq!(
+            desc.flags(),
+            VIRTQ_DESC_F_USED | VIRTQ_DESC_F_AVAIL | VIRTQ_DESC_F_WRITE
         );
     }
 }
