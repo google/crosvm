@@ -3,6 +3,7 @@
 // found in the LICENSE file.
 
 #![deny(missing_docs)]
+#![deny(unsafe_code)]
 
 use std::num::Wrapping;
 use std::sync::atomic::fence;

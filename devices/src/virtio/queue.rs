@@ -5,6 +5,7 @@
 //! virtqueue interface
 
 #![deny(missing_docs)]
+#![deny(unsafe_code)]
 
 use std::ops::Deref;
 use std::ops::DerefMut;
