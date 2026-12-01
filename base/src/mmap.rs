@@ -6,7 +6,6 @@ use std::cmp::min;
 use std::fs::File;
 use std::io;
 use std::mem::size_of;
-use std::mem::MaybeUninit;
 use std::ptr::read_volatile;
 use std::ptr::write_volatile;
 use std::sync::atomic::fence;
@@ -268,19 +267,9 @@ impl MemoryMapping {
     ///     assert!(res.is_ok());
     /// ```
     pub fn write_obj<T: IntoBytes + Immutable>(&self, val: T, offset: usize) -> Result<()> {
-        self.mapping.range_end(offset, size_of::<T>())?;
-        // SAFETY:
-        // `range_end` checked the bounds above, `T: IntoBytes + Immutable` guarantees all bytes of
-        // `val` are initialized with no interior mutability, and `val` is a local stack value that
-        // does not overlap the mapping.
-        unsafe {
-            volatile_copy_to_raw(
-                val.as_bytes().as_ptr(),
-                self.as_ptr().add(offset),
-                size_of::<T>(),
-            );
-        }
-        Ok(())
+        self.get_slice(offset, size_of::<T>())
+            .and_then(|slice| slice.write_obj(val, 0))
+            .map_err(|_| Error::InvalidAddress)
     }
 
     /// Reads an object from the memory region at the given offset using volatile reads.
@@ -303,20 +292,9 @@ impl MemoryMapping {
     ///     assert_eq!(55, num);
     /// ```
     pub fn read_obj<T: FromBytes>(&self, offset: usize) -> Result<T> {
-        self.mapping.range_end(offset, size_of::<T>())?;
-        let mut val = MaybeUninit::<T>::uninit();
-        // SAFETY:
-        // `range_end` checked the bounds above, `val` is a local stack buffer valid for writes of
-        // `size_of::<T>()` bytes that does not overlap the mapping, and `T: FromBytes` guarantees
-        // any initialized bit pattern is a valid `T`.
-        unsafe {
-            volatile_copy_from_raw(
-                self.as_ptr().add(offset),
-                val.as_mut_ptr() as *mut u8,
-                size_of::<T>(),
-            );
-            Ok(val.assume_init())
-        }
+        self.get_slice(offset, size_of::<T>())
+            .and_then(|slice| slice.read_obj(0))
+            .map_err(|_| Error::InvalidAddress)
     }
 
     /// Writes an aligned object to the memory region at the specified offset using

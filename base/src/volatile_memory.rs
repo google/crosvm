@@ -22,6 +22,7 @@
 
 use std::cmp::min;
 use std::mem::size_of_val;
+use std::mem::MaybeUninit;
 use std::ptr::copy;
 use std::ptr::read_unaligned;
 use std::ptr::read_volatile;
@@ -30,10 +31,13 @@ use std::ptr::write_unaligned;
 use std::ptr::write_volatile;
 use std::result;
 use std::slice;
+use std::sync::atomic::AtomicU16;
+use std::sync::atomic::Ordering;
 
 use remain::sorted;
 use thiserror::Error;
 use zerocopy::FromBytes;
+use zerocopy::Immutable;
 use zerocopy::IntoBytes;
 
 use crate::IoBufMut;
@@ -280,6 +284,9 @@ pub(crate) unsafe fn volatile_copy_to_raw(mut src: *const u8, mut dst: *mut u8, 
 #[sorted]
 #[derive(Error, Eq, PartialEq, Debug)]
 pub enum VolatileMemoryError {
+    /// Address `addr` is misaligned for the requested access.
+    #[error("address 0x{addr:x} is misaligned")]
+    Misaligned { addr: usize },
     /// `addr` is out of bounds of the volatile memory slice.
     #[error("address 0x{addr:x} is out of bounds")]
     OutOfBounds { addr: usize },
@@ -545,6 +552,147 @@ impl<'a> VolatileSlice<'a> {
         // `self`, and `self.as_mut_ptr()` is valid for volatile writes of at least `n` bytes.
         unsafe {
             volatile_copy_to_raw(buf.as_ptr() as *const u8, self.as_mut_ptr(), n);
+        }
+    }
+
+    /// Returns a pointer to `[offset, offset + count)` within `self`, or an error if that range
+    /// exceeds `self`.
+    #[inline]
+    fn checked_ptr(&self, offset: usize, count: usize) -> Result<*const u8> {
+        let mem_end = offset
+            .checked_add(count)
+            .ok_or(VolatileMemoryError::Overflow {
+                base: offset,
+                offset: count,
+            })?;
+        if mem_end > self.size() {
+            return Err(Error::OutOfBounds { addr: mem_end });
+        }
+        // SAFETY: `offset <= mem_end <= self.size()`, so `offset` stays within (or, for empty
+        // ranges, at the end of) the memory region covered by `self`.
+        Ok(unsafe { self.as_ptr().add(offset) })
+    }
+
+    /// Validates that `[offset, offset + size_of::<T>())` lies within `self` and that the
+    /// resulting host pointer is naturally aligned for `T`.
+    #[inline]
+    fn checked_aligned_ptr<T>(&self, offset: usize) -> Result<*const T> {
+        let ptr = self.checked_ptr(offset, size_of::<T>())?.cast::<T>();
+        if !ptr.is_aligned() {
+            return Err(Error::Misaligned { addr: ptr as usize });
+        }
+        Ok(ptr)
+    }
+
+    /// Atomically loads a `u16` at `offset` with the given memory `order`.
+    ///
+    /// Returns [`VolatileMemoryError::Overflow`] or [`VolatileMemoryError::OutOfBounds`] if
+    /// `[offset, offset + 2)` exceeds `self`, or [`VolatileMemoryError::Misaligned`] if the
+    /// resulting host pointer is not aligned for `AtomicU16`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `order` is [`Ordering::Release`] or [`Ordering::AcqRel`], like
+    /// [`AtomicU16::load`].
+    #[inline]
+    pub fn load_atomic_u16(&self, offset: usize, order: Ordering) -> Result<u16> {
+        let ptr = self.checked_aligned_ptr::<AtomicU16>(offset)?;
+        // SAFETY: `checked_aligned_ptr` verified that `ptr` is within `self` and aligned for
+        // `AtomicU16`. `VolatileSlice` permits no `&mut`, and `AtomicU16` allows mutation through
+        // `&`, so the reference does not alias a `&mut`. Other threads, other processes, or the
+        // guest may access the same bytes concurrently with non-atomic or differently sized
+        // accesses. That would be a data race, which we accept as for the other accessors on this
+        // type: the access is still a single aligned hardware load, so a race can only affect the
+        // value read.
+        let atomic = unsafe { &*ptr };
+        Ok(atomic.load(order))
+    }
+
+    /// Atomically stores `val` as a `u16` at `offset` with the given memory `order`.
+    ///
+    /// Returns [`VolatileMemoryError::Overflow`] or [`VolatileMemoryError::OutOfBounds`] if
+    /// `[offset, offset + 2)` exceeds `self`, or [`VolatileMemoryError::Misaligned`] if the
+    /// resulting host pointer is not aligned for `AtomicU16`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `order` is [`Ordering::Acquire`] or [`Ordering::AcqRel`], like
+    /// [`AtomicU16::store`].
+    #[inline]
+    pub fn store_atomic_u16(&self, val: u16, offset: usize, order: Ordering) -> Result<()> {
+        let ptr = self.checked_aligned_ptr::<AtomicU16>(offset)?;
+        // SAFETY: `checked_aligned_ptr` verified that `ptr` is within `self` and aligned for
+        // `AtomicU16`. `VolatileSlice` permits no `&mut`, and `AtomicU16` allows mutation through
+        // `&`, so the reference does not alias a `&mut`. Other threads, other processes, or the
+        // guest may access the same bytes concurrently with non-atomic or differently sized
+        // accesses. That would be a data race, which we accept as for the other accessors on this
+        // type: the access is still a single aligned hardware store, so a race can only affect the
+        // values others read.
+        let atomic = unsafe { &*ptr };
+        atomic.store(val, order);
+        Ok(())
+    }
+
+    /// Writes an object at the specified offset using volatile writes.
+    /// Returns Ok(()) if the object fits, or Err if it extends past the end.
+    ///
+    /// This method supports unaligned offsets and is for writing to shared Normal memory (e.g.
+    /// guest RAM or shared memory), not Device MMIO.
+    ///
+    /// # Examples
+    /// * Write a u64 at offset 16.
+    ///
+    /// ```
+    /// #   use base::VolatileSlice;
+    /// #   let mut mem = [0u8; 32];
+    /// #   let vslice = VolatileSlice::new(&mut mem[..]);
+    ///     let res = vslice.write_obj(55u64, 16);
+    ///     assert!(res.is_ok());
+    /// ```
+    #[inline]
+    pub fn write_obj<T: IntoBytes + Immutable>(&self, val: T, offset: usize) -> Result<()> {
+        let ptr = self.checked_ptr(offset, size_of::<T>())?;
+        // SAFETY:
+        // `checked_ptr` checked the bounds above, `T: IntoBytes + Immutable` guarantees all bytes
+        // of `val` are initialized with no interior mutability, and `val` is a local stack value
+        // that does not overlap `self`.
+        unsafe {
+            volatile_copy_to_raw(val.as_bytes().as_ptr(), ptr.cast_mut(), size_of::<T>());
+        }
+        Ok(())
+    }
+
+    /// Reads an object at the given offset using volatile reads.
+    /// Reading from a volatile area isn't strictly atomic as it could change mid-read; however,
+    /// `T: FromBytes` accepts any initialized bit pattern, and volatile reads prevent
+    /// compiler-introduced double fetches after the copy.
+    ///
+    /// This method supports unaligned offsets and is for reading from shared Normal memory (e.g.
+    /// guest RAM or shared memory), not Device MMIO.
+    ///
+    /// # Examples
+    /// * Read a u64 written to offset 16.
+    ///
+    /// ```
+    /// #   use base::VolatileSlice;
+    /// #   let mut mem = [0u8; 32];
+    /// #   let vslice = VolatileSlice::new(&mut mem[..]);
+    ///     let res = vslice.write_obj(55u64, 16);
+    ///     assert!(res.is_ok());
+    ///     let num: u64 = vslice.read_obj(16).unwrap();
+    ///     assert_eq!(55, num);
+    /// ```
+    #[inline]
+    pub fn read_obj<T: FromBytes>(&self, offset: usize) -> Result<T> {
+        let ptr = self.checked_ptr(offset, size_of::<T>())?;
+        let mut val = MaybeUninit::<T>::uninit();
+        // SAFETY:
+        // `checked_ptr` checked the bounds above, `val` is a local stack buffer valid for writes of
+        // `size_of::<T>()` bytes that does not overlap `self`, and `T: FromBytes` guarantees any
+        // initialized bit pattern is a valid `T`.
+        unsafe {
+            volatile_copy_from_raw(ptr, val.as_mut_ptr().cast::<u8>(), size_of::<T>());
+            Ok(val.assume_init())
         }
     }
 
@@ -1140,6 +1288,198 @@ mod tests {
         let mut zst_dst = [(), ()];
         slice.copy_to(&mut zst_dst);
     }
+
+    #[test]
+    fn atomic_u16_round_trip_and_errors() {
+        #[repr(align(8))]
+        struct AlignedBuf([u8; 16]);
+
+        let mut buf = AlignedBuf([0xA5; 16]);
+        {
+            let slice = VolatileSlice::new(&mut buf.0);
+            let base_addr = slice.as_ptr() as usize;
+
+            // Zero offset and exact end-of-slice round trips.
+            slice
+                .store_atomic_u16(0x1234, 0, Ordering::Relaxed)
+                .unwrap();
+            assert_eq!(slice.load_atomic_u16(0, Ordering::Relaxed).unwrap(), 0x1234);
+
+            slice
+                .store_atomic_u16(0xABCD, 14, Ordering::Release)
+                .unwrap();
+            assert_eq!(
+                slice.load_atomic_u16(14, Ordering::Acquire).unwrap(),
+                0xABCD
+            );
+
+            // Misaligned offset on an aligned slice.
+            assert_eq!(
+                slice.load_atomic_u16(1, Ordering::Relaxed),
+                Err(Error::Misaligned {
+                    addr: base_addr + 1
+                })
+            );
+            assert_eq!(
+                slice.store_atomic_u16(0x5555, 13, Ordering::Relaxed),
+                Err(Error::Misaligned {
+                    addr: base_addr + 13
+                })
+            );
+
+            // Out-of-bounds: partial overlap and at/past end.
+            assert_eq!(
+                slice.load_atomic_u16(15, Ordering::Relaxed),
+                Err(Error::OutOfBounds { addr: 17 })
+            );
+            assert_eq!(
+                slice.store_atomic_u16(1, 15, Ordering::Relaxed),
+                Err(Error::OutOfBounds { addr: 17 })
+            );
+            assert_eq!(
+                slice.load_atomic_u16(16, Ordering::Relaxed),
+                Err(Error::OutOfBounds { addr: 18 })
+            );
+
+            // Overflow.
+            assert_eq!(
+                slice.load_atomic_u16(usize::MAX, Ordering::Relaxed),
+                Err(Error::Overflow {
+                    base: usize::MAX,
+                    offset: 2,
+                })
+            );
+            assert_eq!(
+                slice.store_atomic_u16(1, usize::MAX - 1, Ordering::Relaxed),
+                Err(Error::Overflow {
+                    base: usize::MAX - 1,
+                    offset: 2,
+                })
+            );
+        }
+
+        // Verify middle canary bytes were not disturbed.
+        assert_eq!(&buf.0[2..14], &[0xA5; 12]);
+
+        // Zero offset on an unaligned slice must report Misaligned.
+        let unaligned_slice = VolatileSlice::new(&mut buf.0[1..]);
+        let unaligned_addr = unaligned_slice.as_ptr() as usize;
+        assert_eq!(
+            unaligned_slice.load_atomic_u16(0, Ordering::Relaxed),
+            Err(Error::Misaligned {
+                addr: unaligned_addr
+            })
+        );
+        assert_eq!(
+            unaligned_slice.store_atomic_u16(0x9999, 0, Ordering::Relaxed),
+            Err(Error::Misaligned {
+                addr: unaligned_addr
+            })
+        );
+        // Offset 1 within an odd-aligned slice is 2-byte aligned.
+        unaligned_slice
+            .store_atomic_u16(0xBEEF, 1, Ordering::Relaxed)
+            .unwrap();
+        assert_eq!(
+            unaligned_slice
+                .load_atomic_u16(1, Ordering::Relaxed)
+                .unwrap(),
+            0xBEEF
+        );
+    }
+
+    #[test]
+    fn obj_round_trip_and_errors() {
+        #[repr(align(8))]
+        struct AlignedBuf([u8; 17]);
+
+        let mut buf = AlignedBuf([0x5A; 17]);
+        {
+            let slice = VolatileSlice::new(&mut buf.0[..16]);
+
+            // Zero offset and exact end-of-slice round trips for u32 and u64.
+            slice.write_obj(0x1122_3344u32, 0).unwrap();
+            assert_eq!(slice.read_obj::<u32>(0).unwrap(), 0x1122_3344u32);
+
+            slice.write_obj(0x0102_0304_0506_0708u64, 8).unwrap();
+            assert_eq!(slice.read_obj::<u64>(8).unwrap(), 0x0102_0304_0506_0708u64);
+
+            // Check exact end-of-slice for u32 as well (12 + 4 == 16).
+            slice.write_obj(0xAABB_CCDDu32, 12).unwrap();
+            assert_eq!(slice.read_obj::<u32>(12).unwrap(), 0xAABB_CCDDu32);
+
+            // Unaligned offsets.
+            for off in [1, 2, 3, 5] {
+                slice.write_obj(0x5566_7788u32, off).unwrap();
+                assert_eq!(slice.read_obj::<u32>(off).unwrap(), 0x5566_7788u32);
+            }
+            slice.write_obj(0x1112_1314_1516_1718u64, 7).unwrap();
+            assert_eq!(slice.read_obj::<u64>(7).unwrap(), 0x1112_1314_1516_1718u64);
+
+            // Struct round trip.
+            let desc = ByteArrayDesc {
+                addr: [1, 2, 3, 4, 5, 6, 7, 8],
+                len: [9, 10, 11, 12],
+                flags: [13, 14],
+                next: [15, 16],
+            };
+            slice.write_obj(desc, 0).unwrap();
+            assert_eq!(slice.read_obj::<ByteArrayDesc>(0).unwrap(), desc);
+
+            // ZST at zero offset and exact end-of-slice (offset == size).
+            slice.write_obj((), 0).unwrap();
+            slice.read_obj::<()>(0).unwrap();
+            slice.write_obj((), 16).unwrap();
+            slice.read_obj::<()>(16).unwrap();
+            assert_eq!(
+                slice.read_obj::<()>(17),
+                Err(Error::OutOfBounds { addr: 17 })
+            );
+
+            // Out-of-bounds: partial overlap and past end.
+            assert_eq!(
+                slice.read_obj::<u32>(13),
+                Err(Error::OutOfBounds { addr: 17 })
+            );
+            assert_eq!(
+                slice.write_obj(0u32, 16),
+                Err(Error::OutOfBounds { addr: 20 })
+            );
+
+            // Overflow.
+            assert_eq!(
+                slice.read_obj::<u32>(usize::MAX),
+                Err(Error::Overflow {
+                    base: usize::MAX,
+                    offset: 4,
+                })
+            );
+            assert_eq!(
+                slice.write_obj(0u32, usize::MAX - 3),
+                Err(Error::Overflow {
+                    base: usize::MAX - 3,
+                    offset: 4,
+                })
+            );
+        }
+
+        // The byte past the slice was not disturbed.
+        assert_eq!(buf.0[16], 0x5A);
+
+        // Empty slice edge cases.
+        let mut empty = [];
+        let empty_slice = VolatileSlice::new(&mut empty);
+        empty_slice.write_obj((), 0).unwrap();
+        empty_slice.read_obj::<()>(0).unwrap();
+        assert_eq!(
+            empty_slice.read_obj::<u16>(0),
+            Err(Error::OutOfBounds { addr: 2 })
+        );
+        assert_eq!(
+            empty_slice.read_obj::<()>(1),
+            Err(Error::OutOfBounds { addr: 1 })
+        );
+    }
 }
 
 #[cfg(kani)]
@@ -1295,6 +1635,9 @@ mod kani_proofs {
             Err(VolatileMemoryError::OutOfBounds { .. }) => {
                 assert!(offset.checked_add(count).is_some_and(|end| end > total_len));
             }
+            Err(VolatileMemoryError::Misaligned { .. }) => {
+                unreachable!("sub_slice does not enforce alignment");
+            }
         }
 
         match base_slice.offset(offset) {
@@ -1311,6 +1654,120 @@ mod kani_proofs {
                     offset > total_len
                         || (base_slice.as_ptr() as usize).checked_add(offset).is_none()
                 );
+            }
+        }
+    }
+
+    /// Proves memory safety, bounds/alignment checking, and round-trip equivalence for
+    /// `VolatileSlice::load_atomic_u16` and `store_atomic_u16`.
+    #[kani::proof]
+    #[kani::unwind(38)]
+    fn proof_volatile_slice_atomic_u16() {
+        let mut aligned = AlignedBuf(kani::any());
+        let slice_off: usize = kani::any();
+        let slice_len: usize = kani::any();
+        kani::assume(slice_off <= 36);
+        kani::assume(slice_len <= 36 - slice_off);
+
+        let orig = aligned.0;
+        let slice = VolatileSlice::new(&mut aligned.0[slice_off..slice_off + slice_len]);
+        let base_addr = slice.as_ptr() as usize;
+        let offset: usize = kani::any();
+        let val: u16 = kani::any();
+
+        match slice.store_atomic_u16(val, offset, Ordering::Relaxed) {
+            Ok(()) => {
+                assert!(offset.checked_add(2).is_some_and(|end| end <= slice_len));
+                assert_eq!((base_addr + offset) % std::mem::align_of::<AtomicU16>(), 0);
+                assert_eq!(slice.load_atomic_u16(offset, Ordering::Relaxed), Ok(val));
+                assert_eq!(
+                    &aligned.0[slice_off + offset..slice_off + offset + 2],
+                    &val.to_ne_bytes()
+                );
+                assert_eq!(
+                    &aligned.0[..slice_off + offset],
+                    &orig[..slice_off + offset]
+                );
+                assert_eq!(
+                    &aligned.0[slice_off + offset + 2..],
+                    &orig[slice_off + offset + 2..]
+                );
+            }
+            Err(VolatileMemoryError::Overflow { .. }) => {
+                assert!(offset.checked_add(2).is_none());
+                assert!(matches!(
+                    slice.load_atomic_u16(offset, Ordering::Relaxed),
+                    Err(VolatileMemoryError::Overflow { .. })
+                ));
+            }
+            Err(VolatileMemoryError::OutOfBounds { .. }) => {
+                assert!(offset.checked_add(2).is_some_and(|end| end > slice_len));
+                assert!(matches!(
+                    slice.load_atomic_u16(offset, Ordering::Relaxed),
+                    Err(VolatileMemoryError::OutOfBounds { .. })
+                ));
+            }
+            Err(VolatileMemoryError::Misaligned { addr }) => {
+                assert!(offset.checked_add(2).is_some_and(|end| end <= slice_len));
+                assert_eq!(addr, base_addr + offset);
+                assert_ne!(addr % std::mem::align_of::<AtomicU16>(), 0);
+                assert_eq!(
+                    slice.load_atomic_u16(offset, Ordering::Relaxed),
+                    Err(VolatileMemoryError::Misaligned { addr })
+                );
+            }
+        }
+    }
+
+    /// Proves memory safety, bounds checking, and round-trip equivalence for
+    /// `VolatileSlice::read_obj` and `write_obj` at any alignment.
+    #[kani::proof]
+    #[kani::unwind(38)]
+    fn proof_volatile_slice_obj() {
+        let mut aligned = AlignedBuf(kani::any());
+        let slice_off: usize = kani::any();
+        let slice_len: usize = kani::any();
+        kani::assume(slice_off <= 36);
+        kani::assume(slice_len <= 36 - slice_off);
+
+        let orig = aligned.0;
+        let slice = VolatileSlice::new(&mut aligned.0[slice_off..slice_off + slice_len]);
+        let offset: usize = kani::any();
+        let val: u32 = kani::any();
+
+        match slice.write_obj(val, offset) {
+            Ok(()) => {
+                assert!(offset.checked_add(4).is_some_and(|end| end <= slice_len));
+                assert_eq!(slice.read_obj::<u32>(offset), Ok(val));
+                assert_eq!(
+                    &aligned.0[slice_off + offset..slice_off + offset + 4],
+                    &val.to_ne_bytes()
+                );
+                assert_eq!(
+                    &aligned.0[..slice_off + offset],
+                    &orig[..slice_off + offset]
+                );
+                assert_eq!(
+                    &aligned.0[slice_off + offset + 4..],
+                    &orig[slice_off + offset + 4..]
+                );
+            }
+            Err(VolatileMemoryError::Overflow { .. }) => {
+                assert!(offset.checked_add(4).is_none());
+                assert!(matches!(
+                    slice.read_obj::<u32>(offset),
+                    Err(VolatileMemoryError::Overflow { .. })
+                ));
+            }
+            Err(VolatileMemoryError::OutOfBounds { .. }) => {
+                assert!(offset.checked_add(4).is_some_and(|end| end > slice_len));
+                assert!(matches!(
+                    slice.read_obj::<u32>(offset),
+                    Err(VolatileMemoryError::OutOfBounds { .. })
+                ));
+            }
+            Err(VolatileMemoryError::Misaligned { .. }) => {
+                unreachable!("write_obj does not enforce alignment");
             }
         }
     }
