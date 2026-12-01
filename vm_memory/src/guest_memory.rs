@@ -353,6 +353,10 @@ impl GuestMemory {
                 }
             }
 
+            if range.0.checked_add(range.1).is_none() {
+                return Err(Error::InvalidGuestRange(range.0, range.1));
+            }
+
             let size = usize::try_from(range.1)
                 .map_err(|_| Error::MemoryRegionTooLarge(range.1 as u128))?;
             if let Some(file_backed) = &range.2.file_backed {
@@ -1363,6 +1367,32 @@ mod tests {
                 assert!(mmap.read_obj::<u16>(0x0).unwrap() == 0x0420u16);
             }
         }
+    }
+
+    #[test]
+    fn new_with_options_end_overflow() {
+        let size = pagesize() as u64;
+        let opts = MemoryRegionOptions::default();
+
+        // A single range or final range whose end address overflows u64 must be rejected.
+        let single_overflow = [(GuestAddress(u64::MAX - size + 1), size, opts.clone())];
+        assert!(matches!(
+            GuestMemory::new_with_options(&single_overflow),
+            Err(Error::InvalidGuestRange(_, _))
+        ));
+
+        let last_overflow = [
+            (GuestAddress(0), size, opts.clone()),
+            (GuestAddress(u64::MAX - size + 1), size, opts.clone()),
+        ];
+        assert!(matches!(
+            GuestMemory::new_with_options(&last_overflow),
+            Err(Error::InvalidGuestRange(_, _))
+        ));
+
+        let exact_max = [(GuestAddress(u64::MAX - size), size, opts)];
+        let gm = GuestMemory::new_with_options(&exact_max).unwrap();
+        assert_eq!(gm.end_addr(), GuestAddress(u64::MAX));
     }
 
     #[test]
