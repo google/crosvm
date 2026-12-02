@@ -929,6 +929,28 @@ impl std::fmt::Debug for PassthroughFs {
 
 impl PassthroughFs {
     pub fn new(tag: &str, cfg: Config) -> io::Result<PassthroughFs> {
+        Self::new_internal(
+            tag,
+            cfg,
+            #[cfg(all(test, feature = "arc_quota"))]
+            None,
+        )
+    }
+
+    #[cfg(all(test, feature = "arc_quota"))]
+    fn new_with_dbus_address(
+        tag: &str,
+        cfg: Config,
+        dbus_address: &str,
+    ) -> io::Result<PassthroughFs> {
+        Self::new_internal(tag, cfg, Some(dbus_address))
+    }
+
+    fn new_internal(
+        tag: &str,
+        cfg: Config,
+        #[cfg(all(test, feature = "arc_quota"))] dbus_address: Option<&str>,
+    ) -> io::Result<PassthroughFs> {
         // SAFETY: this doesn't modify any memory and we check the return value.
         let raw_descriptor = syscall!(unsafe {
             libc::openat64(
@@ -943,6 +965,18 @@ impl PassthroughFs {
         let (dbus_connection, dbus_fd) = if cfg.privileged_quota_uids.is_empty() {
             (None, None)
         } else {
+            #[cfg(test)]
+            let mut channel = match dbus_address {
+                Some(address) => {
+                    let mut ch =
+                        dbus::channel::Channel::open_private(address).map_err(io::Error::other)?;
+                    ch.register().map_err(io::Error::other)?;
+                    ch
+                }
+                None => dbus::channel::Channel::get_private(dbus::channel::BusType::System)
+                    .map_err(io::Error::other)?,
+            };
+            #[cfg(not(test))]
             let mut channel = dbus::channel::Channel::get_private(dbus::channel::BusType::System)
                 .map_err(io::Error::other)?;
             channel.set_watch_enabled(true);
@@ -1708,6 +1742,63 @@ impl PassthroughFs {
         }
     }
 
+    #[cfg(feature = "arc_quota")]
+    fn set_project_id(&self, data: &dyn AsRawDescriptor, project_id: u32) -> io::Result<()> {
+        let Some(dbus_connection) = self.dbus_connection.as_ref() else {
+            return Ok(());
+        };
+        if !is_android_project_id(project_id) {
+            return Err(io::Error::from_raw_os_error(libc::EINVAL));
+        }
+        let connection = dbus_connection.lock();
+        let proxy = connection.with_proxy(
+            "org.chromium.Spaced",
+            "/org/chromium/Spaced",
+            DEFAULT_DBUS_TIMEOUT,
+        );
+        let file_clone = base::SafeDescriptor::try_from(data)?;
+        match proxy.set_project_id(file_clone.into(), project_id) {
+            Ok(r) => {
+                let r = SetProjectIdReply::parse_from_bytes(&r)
+                    .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+                if !r.success {
+                    return Err(io::Error::from_raw_os_error(r.error));
+                }
+                Ok(())
+            }
+            Err(e) => Err(io::Error::other(e)),
+        }
+    }
+
+    #[cfg(feature = "arc_quota")]
+    fn set_project_inheritance_flag(
+        &self,
+        data: &dyn AsRawDescriptor,
+        enable: bool,
+    ) -> io::Result<()> {
+        let Some(dbus_connection) = self.dbus_connection.as_ref() else {
+            return Ok(());
+        };
+        let connection = dbus_connection.lock();
+        let proxy = connection.with_proxy(
+            "org.chromium.Spaced",
+            "/org/chromium/Spaced",
+            DEFAULT_DBUS_TIMEOUT,
+        );
+        let file_clone = base::SafeDescriptor::try_from(data)?;
+        match proxy.set_project_inheritance_flag(file_clone.into(), enable) {
+            Ok(r) => {
+                let r = SetProjectInheritanceFlagReply::parse_from_bytes(&r)
+                    .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+                if !r.success {
+                    return Err(io::Error::from_raw_os_error(r.error));
+                }
+                Ok(())
+            }
+            Err(e) => Err(io::Error::other(e)),
+        }
+    }
+
     fn set_fsxattr<R: io::Read>(
         &self,
         #[cfg_attr(not(feature = "arc_quota"), allow(unused_variables))] ctx: Context,
@@ -1747,31 +1838,9 @@ impl PassthroughFs {
             // Project ID cannot be changed inside a user namespace.
             // Use Spaced to avoid this restriction.
             if current_attr.fsx_projid != in_attr.fsx_projid {
-                let connection = self.dbus_connection.as_ref().unwrap().lock();
-                let proxy = connection.with_proxy(
-                    "org.chromium.Spaced",
-                    "/org/chromium/Spaced",
-                    DEFAULT_DBUS_TIMEOUT,
-                );
-                let project_id = in_attr.fsx_projid;
-                if !is_android_project_id(project_id) {
-                    return Err(io::Error::from_raw_os_error(libc::EINVAL));
+                if let Err(e) = self.set_project_id(&*data, in_attr.fsx_projid) {
+                    return Ok(IoctlReply::Done(Err(e)));
                 }
-                let file_clone = base::SafeDescriptor::try_from(&*data)?;
-                match proxy.set_project_id(file_clone.into(), project_id) {
-                    Ok(r) => {
-                        let r = SetProjectIdReply::parse_from_bytes(&r)
-                            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-                        if !r.success {
-                            return Ok(IoctlReply::Done(Err(io::Error::from_raw_os_error(
-                                r.error,
-                            ))));
-                        }
-                    }
-                    Err(e) => {
-                        return Err(io::Error::other(e));
-                    }
-                };
             }
         }
 
@@ -1842,30 +1911,12 @@ impl PassthroughFs {
             // Project inheritance flag cannot be changed inside a user namespace.
             // Use Spaced to avoid this restriction.
             if (in_flags & FS_PROJINHERIT_FL) != (current_flags & FS_PROJINHERIT_FL) {
-                let connection = self.dbus_connection.as_ref().unwrap().lock();
-                let proxy = connection.with_proxy(
-                    "org.chromium.Spaced",
-                    "/org/chromium/Spaced",
-                    DEFAULT_DBUS_TIMEOUT,
-                );
-                // If the input flags contain FS_PROJINHERIT_FL, then it is a set. Otherwise it is a
-                // reset.
+                // If the input flags contain FS_PROJINHERIT_FL, then it is a set. Otherwise it is
+                // a reset.
                 let enable = (in_flags & FS_PROJINHERIT_FL) == FS_PROJINHERIT_FL;
-                let file_clone = base::SafeDescriptor::try_from(&*data)?;
-                match proxy.set_project_inheritance_flag(file_clone.into(), enable) {
-                    Ok(r) => {
-                        let r = SetProjectInheritanceFlagReply::parse_from_bytes(&r)
-                            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-                        if !r.success {
-                            return Ok(IoctlReply::Done(Err(io::Error::from_raw_os_error(
-                                r.error,
-                            ))));
-                        }
-                    }
-                    Err(e) => {
-                        return Err(io::Error::other(e));
-                    }
-                };
+                if let Err(e) = self.set_project_inheritance_flag(&*data, enable) {
+                    return Ok(IoctlReply::Done(Err(e)));
+                }
             }
         }
 
@@ -5981,3 +6032,7 @@ mod tests {
         assert_eq!(err.raw_os_error(), Some(libc::EPERM));
     }
 }
+
+#[cfg(test)]
+#[cfg(feature = "arc_quota")]
+mod quota_tests;
