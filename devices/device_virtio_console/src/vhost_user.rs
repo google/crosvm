@@ -82,6 +82,11 @@ impl VhostUserDevice for ConsoleBackend {
         self.device.console.features() | 1 << VHOST_USER_F_PROTOCOL_FEATURES
     }
 
+    fn ack_features(&mut self, value: u64) -> anyhow::Result<()> {
+        self.device.console.ack_features(value);
+        Ok(())
+    }
+
     fn protocol_features(&self) -> VhostUserProtocolFeatures {
         VhostUserProtocolFeatures::CONFIG
             | VhostUserProtocolFeatures::MQ

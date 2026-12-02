@@ -360,3 +360,58 @@ fn run_builtin_console_multiport_test(config: VmConfig) -> anyhow::Result<()> {
 fn builtin_console_multiport_names_and_io() -> anyhow::Result<()> {
     run_builtin_console_multiport_test(VmConfig::new())
 }
+
+/// Tests that host input written to a multiport data port before guest userspace opens
+/// `/dev/vport*` (and again while the port is closed between opens) is buffered rather than
+/// discarded by the guest kernel's `virtio_console` driver.
+#[test]
+fn builtin_console_multiport_buffers_before_guest_open() -> anyhow::Result<()> {
+    let temp_dir = TempDir::new()?;
+    let out_file = temp_dir.path().join("early.out");
+    let in_fifo = temp_dir.path().join("early.in");
+    let cpath = CString::new(in_fifo.to_str().unwrap()).unwrap();
+    // SAFETY: `cpath` is a valid NUL-terminated path in a temporary directory.
+    assert_eq!(unsafe { libc::mkfifo(cpath.as_ptr(), 0o600) }, 0);
+
+    // Open read+write on the host so writing does not block and crosvm does not observe EOF.
+    let mut host_in = OpenOptions::new().read(true).write(true).open(&in_fifo)?;
+    host_in.write_all(b"before-open\n")?;
+    host_in.flush()?;
+
+    let extra_args = vec![
+        "--mem".to_owned(),
+        "512".to_owned(),
+        "--serial".to_owned(),
+        "hardware=virtio-console,num=2,multiport,max-ports=1".to_owned(),
+        "--virtio-console-port".to_owned(),
+        format!(
+            "type=file,name=early,id=0,path={},input={}",
+            out_file.display(),
+            in_fifo.display(),
+        ),
+    ];
+
+    let mut vm = TestVm::new(VmConfig::new().extra_args(extra_args)).unwrap();
+    vm.exec_in_guest("mount -t sysfs sysfs /sys")?;
+
+    let named_ports = named_virtio_ports(&mut vm)?;
+    let dev = named_ports
+        .iter()
+        .find(|(_, name)| name == "early")
+        .map(|(dev, _)| dev.as_str())
+        .unwrap_or_else(|| panic!("port early not found in {named_ports:?}"));
+
+    // First open must receive the line written before the guest opened the port.
+    let first = vm.exec_in_guest(&format!("head -1 /dev/{dev}"))?.stdout;
+    assert_eq!(first.trim_end(), "before-open");
+
+    // Now the guest has closed the port (sending PORT_OPEN(0)). Write a second line while the
+    // port is closed and confirm a subsequent open still receives it.
+    host_in.write_all(b"after-reopen\n")?;
+    host_in.flush()?;
+    std::thread::sleep(std::time::Duration::from_millis(50));
+
+    let second = vm.exec_in_guest(&format!("head -1 /dev/{dev}"))?.stdout;
+    assert_eq!(second.trim_end(), "after-reopen");
+    Ok(())
+}

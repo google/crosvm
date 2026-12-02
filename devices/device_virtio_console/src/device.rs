@@ -23,6 +23,7 @@ use crate::worker::WorkerPort;
 
 pub struct ConsoleDevice {
     avail_features: u64,
+    acked_features: u64,
     /// Ports indexed by port ID. A `None` slot is never advertised to the driver.
     pub(crate) ports: Vec<Option<ConsolePort>>,
     worker: Option<WorkerHandle>,
@@ -31,6 +32,7 @@ pub struct ConsoleDevice {
 #[derive(Serialize, Deserialize)]
 pub struct ConsoleSnapshot {
     avail_features: u64,
+    acked_features: u64,
     pub(super) ports: Vec<Option<ConsolePortSnapshot>>,
 }
 
@@ -39,6 +41,7 @@ impl ConsoleDevice {
     pub fn new_single_port(protection_type: ProtectionType, port: ConsolePort) -> ConsoleDevice {
         ConsoleDevice {
             avail_features: base_features(protection_type),
+            acked_features: 0,
             ports: vec![Some(port)],
             worker: None,
         }
@@ -59,13 +62,25 @@ impl ConsoleDevice {
 
         ConsoleDevice {
             avail_features,
+            acked_features: 0,
             ports,
             worker: None,
         }
     }
 
+    fn acked_multiport(&self) -> bool {
+        self.acked_features & (1 << VIRTIO_CONSOLE_F_MULTIPORT) != 0
+    }
+
     pub fn features(&self) -> u64 {
         self.avail_features
+    }
+
+    pub fn ack_features(&mut self, value: u64) {
+        self.acked_features |= value & self.avail_features;
+        for port in self.ports.iter().flatten() {
+            port.set_multiport(self.acked_multiport());
+        }
     }
 
     pub fn max_ports(&self) -> usize {
@@ -142,6 +157,11 @@ impl ConsoleDevice {
             let _ = self.stop_queue(idx);
         }
         self.ensure_worker_stopped();
+        self.acked_features = 0;
+        for port in self.ports.iter().flatten() {
+            port.set_multiport(false);
+            port.set_port_open(false);
+        }
         Ok(())
     }
 
@@ -166,6 +186,7 @@ impl ConsoleDevice {
 
         Ok(ConsoleSnapshot {
             avail_features: self.avail_features,
+            acked_features: self.acked_features,
             ports,
         })
     }
@@ -176,6 +197,12 @@ impl ConsoleDevice {
             "Virtio console incorrect features for restore: Expected: {}, Actual: {}",
             self.avail_features,
             snap.avail_features,
+        );
+        anyhow::ensure!(
+            snap.acked_features & !self.avail_features == 0,
+            "Virtio console unexpected acked features for restore: Avail: {:#x}, Acked: {:#x}",
+            self.avail_features,
+            snap.acked_features,
         );
         anyhow::ensure!(
             self.ports.len() == snap.ports.len(),
@@ -192,8 +219,11 @@ impl ConsoleDevice {
             );
         }
 
+        self.acked_features = snap.acked_features;
+        let multiport = self.acked_multiport();
         for (port, port_snap) in self.ports.iter_mut().zip(snap.ports.iter()) {
             if let (Some(port), Some(port_snap)) = (port, port_snap) {
+                port.set_multiport(multiport);
                 port.restore(port_snap);
             }
         }

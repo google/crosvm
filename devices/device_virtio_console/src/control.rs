@@ -140,11 +140,19 @@ fn process_control_msg(
             Ok(())
         }
         VIRTIO_CONSOLE_PORT_OPEN => {
+            let port = ports
+                .get(id as usize)
+                .and_then(Option::as_ref)
+                .with_context(|| format!("invalid port id {id}"))?;
             match value {
-                // Currently, port state change is not supported, default is open.
-                // And only print debug info here.
-                0 => debug!("console port{id} close"),
-                1 => debug!("console port{id} open"),
+                0 => {
+                    debug!("console port{id} close");
+                    port.set_port_open(false);
+                }
+                1 => {
+                    debug!("console port{id} open");
+                    port.set_port_open(true);
+                }
                 _ => error!("console port{id} unknown value {value}"),
             }
             Ok(())
@@ -361,6 +369,97 @@ mod tests {
             decode_msg(&pending.pop_front().unwrap()),
             (2, VIRTIO_CONSOLE_PORT_NAME, 0, b"console-port".as_slice())
         );
+    }
+
+    #[test]
+    fn test_port_open_tracks_port_open_state() {
+        let mut p0 = ConsolePort::new(
+            None,
+            None,
+            Some(ConsolePortInfo {
+                console: false,
+                name: Some("data-port".to_string()),
+            }),
+            Vec::new(),
+        );
+        let mut p1 = ConsolePort::new(
+            None,
+            None,
+            Some(ConsolePortInfo {
+                console: true,
+                name: Some("console-port".to_string()),
+            }),
+            Vec::new(),
+        );
+        let ports = vec![
+            Some(WorkerPort::from_console_port(&mut p0)),
+            Some(WorkerPort::from_console_port(&mut p1)),
+        ];
+        let mut pending = VecDeque::new();
+
+        assert!(!ports[0].as_ref().unwrap().is_port_open());
+        assert!(!ports[1].as_ref().unwrap().is_port_open());
+
+        process_control_msg(
+            virtio_console_control {
+                id: 0.into(),
+                event: VIRTIO_CONSOLE_PORT_OPEN.into(),
+                value: 1.into(),
+            },
+            &ports,
+            &mut pending,
+        )
+        .unwrap();
+        assert!(ports[0].as_ref().unwrap().is_port_open());
+
+        process_control_msg(
+            virtio_console_control {
+                id: 0.into(),
+                event: VIRTIO_CONSOLE_PORT_OPEN.into(),
+                value: 0.into(),
+            },
+            &ports,
+            &mut pending,
+        )
+        .unwrap();
+        assert!(!ports[0].as_ref().unwrap().is_port_open());
+
+        // Console ports are gated identically to non-console ports in multiport mode.
+        process_control_msg(
+            virtio_console_control {
+                id: 1.into(),
+                event: VIRTIO_CONSOLE_PORT_OPEN.into(),
+                value: 1.into(),
+            },
+            &ports,
+            &mut pending,
+        )
+        .unwrap();
+        assert!(ports[1].as_ref().unwrap().is_port_open());
+
+        process_control_msg(
+            virtio_console_control {
+                id: 1.into(),
+                event: VIRTIO_CONSOLE_PORT_OPEN.into(),
+                value: 0.into(),
+            },
+            &ports,
+            &mut pending,
+        )
+        .unwrap();
+        assert!(!ports[1].as_ref().unwrap().is_port_open());
+
+        // Unused port IDs are rejected.
+        process_control_msg(
+            virtio_console_control {
+                id: 9.into(),
+                event: VIRTIO_CONSOLE_PORT_OPEN.into(),
+                value: 1.into(),
+            },
+            &ports,
+            &mut pending,
+        )
+        .expect_err("PORT_OPEN for an invalid port id should fail");
     }
 
     #[test]

@@ -146,6 +146,10 @@ impl VirtioDevice for Console {
         self.console.features()
     }
 
+    fn ack_features(&mut self, value: u64) {
+        self.console.ack_features(value);
+    }
+
     fn device_type(&self) -> DeviceType {
         DeviceType::Console
     }
@@ -1126,6 +1130,10 @@ pub(crate) mod tests {
 
     #[test]
     fn test_multiport_snapshot_restore_validates_slots() {
+        use std::time::Duration;
+        use std::time::Instant;
+
+        use devices::virtio::device_constants::console::VIRTIO_CONSOLE_F_MULTIPORT;
         use devices::SerialHardware;
         use devices::SerialType;
 
@@ -1156,8 +1164,14 @@ pub(crate) mod tests {
         let port_buf = |c: &Console, id: usize| -> Vec<u8> {
             port_input(c, id).lock().iter().copied().collect()
         };
+        let port_open =
+            |c: &Console, id: usize| c.console.ports[id].as_ref().unwrap().is_port_open();
 
         let mut src = make_console(&[false, true, false, true]);
+        src.ack_features(1 << VIRTIO_CONSOLE_F_MULTIPORT);
+        assert!(!port_open(&src, 1));
+        assert!(!port_open(&src, 3));
+        src.console.ports[1].as_ref().unwrap().set_port_open(true);
         port_input(&src, 1).lock().extend(b"port1");
         port_input(&src, 3).lock().extend(b"port3");
         let snap = src.virtio_snapshot().expect("failed to snapshot");
@@ -1166,6 +1180,41 @@ pub(crate) mod tests {
         dst.virtio_restore(snap.clone()).unwrap();
         assert_eq!(port_buf(&dst, 1), b"port1");
         assert_eq!(port_buf(&dst, 3), b"port3");
+        assert!(port_open(&dst, 1));
+        assert!(!port_open(&dst, 3));
+
+        // On wake, port 1 (open) drains immediately while port 3 (closed) keeps buffering.
+        let mut rx1 = TestRxQueue::new(4096);
+        rx1.offer();
+        let TestRxQueue {
+            guest: mut rx1_guest,
+            queue: rx1_queue,
+        } = rx1;
+        let mut rx3 = TestRxQueue::new(4096);
+        rx3.offer();
+        let TestRxQueue {
+            guest: mut rx3_guest,
+            queue: rx3_queue,
+        } = rx3;
+        dst.virtio_wake(Some((
+            rx1_guest.mem.clone(),
+            Interrupt::new_for_test(),
+            BTreeMap::from([(4, rx1_queue), (8, rx3_queue)]),
+        )))
+        .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut delivered1 = None;
+        while delivered1.is_none() && Instant::now() < deadline {
+            delivered1 = rx1_guest.take_used();
+            if delivered1.is_none() {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        }
+        assert_eq!(delivered1.as_deref(), Some(b"port1".as_slice()));
+        std::thread::sleep(Duration::from_millis(20));
+        assert_eq!(rx3_guest.take_used(), None);
+        assert_eq!(port_buf(&dst, 3), b"port3");
+        dst.reset().unwrap();
 
         // Mismatched slot occupancy or port count must fail without mutating existing buffers.
         let mut shifted = make_console(&[true, false, true, false]);
@@ -1176,22 +1225,233 @@ pub(crate) mod tests {
             .virtio_restore(snap)
             .is_err());
 
-        // Legacy single-port snapshots serialized `ports` without `Option`; CBOR keeps them valid.
+        // Unexpected acked_features in a snapshot must be rejected without mutating state.
         #[derive(serde::Serialize)]
-        struct LegacyConsoleSnapshot {
+        struct BadAckedSnapshot {
             avail_features: u64,
-            ports: Vec<crate::port::ConsolePortSnapshot>,
+            acked_features: u64,
+            ports: Vec<Option<crate::port::ConsolePortSnapshot>>,
         }
         let (_ctx, mut single) = create_device();
-        let legacy_snap = AnySnapshot::to_any(LegacyConsoleSnapshot {
+        port_input(&single, 0).lock().extend(b"keep");
+        let bad_acked = AnySnapshot::to_any(BadAckedSnapshot {
             avail_features: single.features(),
-            ports: vec![crate::port::ConsolePortSnapshot {
-                input_buffer: b"legacy".to_vec(),
-            }],
+            acked_features: 1 << VIRTIO_CONSOLE_F_MULTIPORT,
+            ports: vec![Some(crate::port::ConsolePortSnapshot {
+                input_buffer: b"drop".to_vec(),
+                port_open: false,
+            })],
         })
         .unwrap();
-        single.virtio_restore(legacy_snap).unwrap();
-        assert_eq!(port_buf(&single, 0), b"legacy");
+        assert!(single.virtio_restore(bad_acked).is_err());
+        assert_eq!(port_buf(&single, 0), b"keep");
+
+        // Single-port restore keeps RX active when `port_open` is `false`.
+        let closed_single = AnySnapshot::to_any(BadAckedSnapshot {
+            avail_features: single.features(),
+            acked_features: 0,
+            ports: vec![Some(crate::port::ConsolePortSnapshot {
+                input_buffer: b"open".to_vec(),
+                port_open: false,
+            })],
+        })
+        .unwrap();
+        single.virtio_restore(closed_single).unwrap();
+        assert_eq!(port_buf(&single, 0), b"open");
+        assert!(!port_open(&single, 0));
+        assert!(single.console.ports[0].as_ref().unwrap().is_rx_active());
+    }
+
+    #[test]
+    fn test_multiport_buffers_input_until_guest_port_open() {
+        use std::time::Duration;
+        use std::time::Instant;
+
+        use devices::virtio::device_constants::console::virtio_console_control;
+        use devices::virtio::device_constants::console::VIRTIO_CONSOLE_F_MULTIPORT;
+        use devices::virtio::device_constants::console::VIRTIO_CONSOLE_PORT_OPEN;
+        use devices::SerialHardware;
+        use devices::SerialType;
+
+        let mut console = VirtioConsoleModule::Multi {
+            device: SerialParameters {
+                hardware: SerialHardware::VirtioConsole,
+                multiport: true,
+                ..Default::default()
+            },
+            ports: vec![Some(VirtioConsolePortParameters {
+                type_: SerialType::Sink,
+                name: Some("echo".to_string()),
+                ..Default::default()
+            })],
+        }
+        .create_console(ProtectionType::Unprotected)
+        .unwrap();
+
+        // Multiport gating activates once the driver negotiates `VIRTIO_CONSOLE_F_MULTIPORT`.
+        console.ack_features(1 << VIRTIO_CONSOLE_F_MULTIPORT);
+        assert!(!console.console.ports[0].as_ref().unwrap().is_rx_active());
+
+        let input_buffer = console.console.ports[0]
+            .as_ref()
+            .unwrap()
+            .clone_input_buffer();
+        let in_avail_evt = console.console.ports[0]
+            .as_mut()
+            .unwrap()
+            .clone_in_avail_evt()
+            .unwrap();
+        input_buffer.lock().extend(b"ping\n");
+
+        let mut rxq = TestRxQueue::new(4096);
+        rxq.offer();
+        let TestRxQueue {
+            guest: mut rx_guest,
+            queue: rx_queue,
+        } = rxq;
+        let rx_kick = rx_queue.event().try_clone().unwrap();
+
+        let ctrl_msg_size = std::mem::size_of::<virtio_console_control>() as u32;
+        let TestRxQueue {
+            guest: mut ctrl_guest,
+            queue: ctrl_queue,
+        } = TestRxQueue::with_desc_flags(ctrl_msg_size, 0);
+        let ctrl_kick = ctrl_queue.event().try_clone().unwrap();
+
+        console
+            .activate(
+                rx_guest.mem.clone(),
+                Interrupt::new_for_test(),
+                BTreeMap::from([(0, rx_queue), (3, ctrl_queue)]),
+            )
+            .unwrap();
+
+        // Kicking receiveq and input availability before PORT_OPEN(1) must not consume RX buffers
+        // or drop buffered host input.
+        rx_kick.signal().unwrap();
+        in_avail_evt.signal().unwrap();
+        std::thread::sleep(Duration::from_millis(20));
+        assert_eq!(rx_guest.take_used(), None);
+        assert_eq!(
+            input_buffer.lock().iter().copied().collect::<Vec<_>>(),
+            b"ping\n"
+        );
+
+        let send_ctrl = |ctrl_guest: &mut TestRxGuest, value: u16| {
+            let msg = virtio_console_control {
+                id: 0.into(),
+                event: VIRTIO_CONSOLE_PORT_OPEN.into(),
+                value: value.into(),
+            };
+            ctrl_guest
+                .mem
+                .write_obj_at_addr(msg, GuestAddress(TestRxQueue::BUF_ADDR))
+                .unwrap();
+            ctrl_guest.offer();
+            ctrl_kick.signal().unwrap();
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while ctrl_guest.take_used().is_none() && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        };
+
+        // Once the guest opens the port, buffered bytes must drain into receiveq immediately.
+        send_ctrl(&mut ctrl_guest, 1);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut delivered = None;
+        while delivered.is_none() && Instant::now() < deadline {
+            delivered = rx_guest.take_used();
+            if delivered.is_none() {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        }
+        assert_eq!(delivered.as_deref(), Some(b"ping\n".as_slice()));
+        assert!(input_buffer.lock().is_empty());
+
+        // Closing the port pauses delivery again until the guest re-opens it.
+        send_ctrl(&mut ctrl_guest, 0);
+        rx_guest.offer();
+        input_buffer.lock().extend(b"again\n");
+        in_avail_evt.signal().unwrap();
+        std::thread::sleep(Duration::from_millis(20));
+        assert_eq!(rx_guest.take_used(), None);
+
+        send_ctrl(&mut ctrl_guest, 1);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut delivered2 = None;
+        while delivered2.is_none() && Instant::now() < deadline {
+            delivered2 = rx_guest.take_used();
+            if delivered2.is_none() {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        }
+        assert_eq!(delivered2.as_deref(), Some(b"again\n".as_slice()));
+
+        console.reset().unwrap();
+        assert!(console.console.ports[0].as_ref().unwrap().is_rx_active());
+        assert!(!console.console.ports[0].as_ref().unwrap().is_port_open());
+    }
+
+    #[test]
+    fn test_multiport_device_without_acked_multiport_stays_open() {
+        use std::time::Duration;
+        use std::time::Instant;
+
+        use devices::virtio::device_constants::console::VIRTIO_CONSOLE_F_MULTIPORT;
+        use devices::SerialHardware;
+        use devices::SerialType;
+
+        let mut console = VirtioConsoleModule::Multi {
+            device: SerialParameters {
+                hardware: SerialHardware::VirtioConsole,
+                multiport: true,
+                ..Default::default()
+            },
+            ports: vec![Some(VirtioConsolePortParameters {
+                type_: SerialType::Sink,
+                name: Some("echo".to_string()),
+                ..Default::default()
+            })],
+        }
+        .create_console(ProtectionType::Unprotected)
+        .unwrap();
+
+        // Acknowledge everything except VIRTIO_CONSOLE_F_MULTIPORT: a non-multiport driver never
+        // opens control queues or sends PORT_OPEN, so port 0 must deliver input immediately.
+        console.ack_features(console.features() & !(1 << VIRTIO_CONSOLE_F_MULTIPORT));
+        assert!(console.console.ports[0].as_ref().unwrap().is_rx_active());
+
+        let input_buffer = console.console.ports[0]
+            .as_ref()
+            .unwrap()
+            .clone_input_buffer();
+        input_buffer.lock().extend(b"early\n");
+
+        let mut rxq = TestRxQueue::new(4096);
+        rxq.offer();
+        let TestRxQueue {
+            guest: mut rx_guest,
+            queue: rx_queue,
+        } = rxq;
+
+        console
+            .activate(
+                rx_guest.mem.clone(),
+                Interrupt::new_for_test(),
+                BTreeMap::from([(0, rx_queue)]),
+            )
+            .unwrap();
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut delivered = None;
+        while delivered.is_none() && Instant::now() < deadline {
+            delivered = rx_guest.take_used();
+            if delivered.is_none() {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        }
+        assert_eq!(delivered.as_deref(), Some(b"early\n".as_slice()));
+        console.reset().unwrap();
     }
 
     #[cfg(any(target_os = "android", target_os = "linux"))]

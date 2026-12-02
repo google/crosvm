@@ -6,6 +6,8 @@
 
 use std::collections::BTreeMap;
 use std::collections::VecDeque;
+use std::sync::atomic::AtomicBool;
+use std::sync::atomic::Ordering;
 use std::sync::mpsc;
 use std::sync::Arc;
 
@@ -40,6 +42,8 @@ pub struct WorkerPort {
     in_avail_evt: Event,
     in_space_evt: Event,
     input_buffer: Arc<Mutex<VecDeque<u8>>>,
+    multiport: Arc<AtomicBool>,
+    port_open: Arc<AtomicBool>,
     output: Box<dyn std::io::Write + Send>,
 }
 
@@ -48,6 +52,8 @@ impl WorkerPort {
         let in_avail_evt = port.clone_in_avail_evt().unwrap();
         let in_space_evt = port.clone_in_space_evt().unwrap();
         let input_buffer = port.clone_input_buffer();
+        let multiport = port.clone_multiport();
+        let port_open = port.clone_port_open();
         let output = port
             .take_output()
             .unwrap_or_else(|| Box::new(std::io::sink()));
@@ -57,6 +63,8 @@ impl WorkerPort {
             in_avail_evt,
             in_space_evt,
             input_buffer,
+            multiport,
+            port_open,
             output,
         }
     }
@@ -75,6 +83,19 @@ impl WorkerPort {
 
     pub fn name(&self) -> Option<&str> {
         self.info.as_ref().and_then(ConsolePortInfo::name)
+    }
+
+    pub fn is_rx_active(&self) -> bool {
+        !self.multiport.load(Ordering::Acquire) || self.port_open.load(Ordering::Acquire)
+    }
+
+    #[cfg(test)]
+    pub fn is_port_open(&self) -> bool {
+        self.port_open.load(Ordering::Acquire)
+    }
+
+    pub fn set_port_open(&self, open: bool) {
+        self.port_open.store(open, Ordering::Release);
     }
 }
 
@@ -196,8 +217,14 @@ impl Worker {
                         }
 
                         if let (Some(port), Some(receiveq)) = (port, receiveq) {
-                            let mut input_buffer = port.input_buffer.lock();
-                            process_receive_queue(&mut input_buffer, &port.in_space_evt, receiveq);
+                            if port.is_rx_active() {
+                                let mut input_buffer = port.input_buffer.lock();
+                                process_receive_queue(
+                                    &mut input_buffer,
+                                    &port.in_space_evt,
+                                    receiveq,
+                                );
+                            }
                         }
                     }
                     Token::ControlReceiveQueueAvailable => {
@@ -231,6 +258,30 @@ impl Worker {
                                 ctrl_receiveq,
                                 &mut self.pending_receive_control_msgs,
                             )
+                        }
+
+                        // Drain any host input buffered while a multiport port waited for
+                        // `VIRTIO_CONSOLE_PORT_OPEN(1)`.
+                        for (port_id, port) in self.ports.iter().enumerate() {
+                            let Some(port) = port.as_ref() else {
+                                continue;
+                            };
+                            if !port.is_rx_active() {
+                                continue;
+                            }
+                            let Some(receiveq) = receiveq_idx(port_id as u32)
+                                .and_then(|idx| self.queues.get_mut(&idx))
+                            else {
+                                continue;
+                            };
+                            let mut input_buffer = port.input_buffer.lock();
+                            if !input_buffer.is_empty() {
+                                process_receive_queue(
+                                    &mut input_buffer,
+                                    &port.in_space_evt,
+                                    receiveq,
+                                );
+                            }
                         }
                     }
                     Token::WorkerRequest => {
@@ -271,9 +322,11 @@ impl Worker {
             self.wait_ctx
                 .add(queue.event(), Token::ReceiveQueueAvailable(port_id))?;
             if let Some(port) = self.ports.get(port_id as usize).and_then(Option::as_ref) {
-                let mut input_buffer = port.input_buffer.lock();
-                if !input_buffer.is_empty() {
-                    process_receive_queue(&mut input_buffer, &port.in_space_evt, &mut queue);
+                if port.is_rx_active() {
+                    let mut input_buffer = port.input_buffer.lock();
+                    if !input_buffer.is_empty() {
+                        process_receive_queue(&mut input_buffer, &port.in_space_evt, &mut queue);
+                    }
                 }
             }
         } else if let Some(port_id) = transmitq_port_id(idx) {

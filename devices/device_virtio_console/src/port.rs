@@ -66,6 +66,13 @@ pub struct ConsolePort {
     // `MAX_INPUT_BUFFER_BYTES` and drains on `kill_evt` for snapshots, not teardown or restore.
     drain_on_kill: Arc<AtomicBool>,
 
+    // Whether the driver negotiated `VIRTIO_CONSOLE_F_MULTIPORT`.
+    multiport: Arc<AtomicBool>,
+
+    // Whether the guest last opened this port via `VIRTIO_CONSOLE_PORT_OPEN(1)`. Only gates RX
+    // delivery when `multiport` is true.
+    port_open: Arc<AtomicBool>,
+
     input_thread: Option<WorkerThread<InStreamType>>,
 
     keep_descriptors: Vec<Descriptor>,
@@ -74,6 +81,7 @@ pub struct ConsolePort {
 #[derive(Serialize, Deserialize)]
 pub struct ConsolePortSnapshot {
     pub(super) input_buffer: Vec<u8>,
+    pub(super) port_open: bool,
 }
 
 impl ConsolePort {
@@ -91,6 +99,8 @@ impl ConsolePort {
             input_buffer,
             input_events: None,
             drain_on_kill: Arc::new(AtomicBool::new(false)),
+            multiport: Arc::new(AtomicBool::new(false)),
+            port_open: Arc::new(AtomicBool::new(false)),
             input_thread: None,
             keep_descriptors: keep_rds.iter().map(|rd| Descriptor(*rd)).collect(),
         }
@@ -136,6 +146,32 @@ impl ConsolePort {
         self.info.as_ref()
     }
 
+    pub fn clone_multiport(&self) -> Arc<AtomicBool> {
+        self.multiport.clone()
+    }
+
+    pub fn set_multiport(&self, multiport: bool) {
+        self.multiport.store(multiport, Ordering::Release);
+    }
+
+    pub fn clone_port_open(&self) -> Arc<AtomicBool> {
+        self.port_open.clone()
+    }
+
+    #[cfg(test)]
+    pub fn is_port_open(&self) -> bool {
+        self.port_open.load(Ordering::Acquire)
+    }
+
+    #[cfg(test)]
+    pub fn is_rx_active(&self) -> bool {
+        !self.multiport.load(Ordering::Acquire) || self.port_open.load(Ordering::Acquire)
+    }
+
+    pub fn set_port_open(&self, open: bool) {
+        self.port_open.store(open, Ordering::Release);
+    }
+
     pub fn start_input_thread(&mut self) {
         // Spawn a separate thread to poll input.
         // A thread is used because io::Read only provides a blocking interface, and there is no
@@ -177,8 +213,12 @@ impl ConsolePort {
         self.stop_input_thread();
         self.drain_on_kill.store(false, Ordering::Release);
         let input_buffer = self.input_buffer.lock().iter().copied().collect();
+        let port_open = self.port_open.load(Ordering::Acquire);
         self.start_input_thread();
-        ConsolePortSnapshot { input_buffer }
+        ConsolePortSnapshot {
+            input_buffer,
+            port_open,
+        }
     }
 
     pub fn restore(&mut self, snap: &ConsolePortSnapshot) {
@@ -189,6 +229,7 @@ impl ConsolePort {
         input_buffer.clear();
         input_buffer.extend(snap.input_buffer.iter());
         drop(input_buffer);
+        self.port_open.store(snap.port_open, Ordering::Release);
 
         self.start_input_thread();
     }
