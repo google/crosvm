@@ -1,0 +1,89 @@
+# Agentic code review configuration (ChAI).
+# Imported by root //DIR_METADATA via `mixins: "//.agents/COMMON_METADATA"`.
+#
+# For schema details, see:
+#   https://source.chromium.org/chromium/infra/infra/+/HEAD:go/src/infra/tools/dirmd/proto/dir_metadata.proto
+
+agentic_review {
+  # Generalist crosvm review guidelines (applies to all first-party files).
+  capability_groups {
+    review_capability_skills: ".agents/skills/crosvm-code-review/SKILL.md"
+    # Exclude vendored and external third-party crates/submodules
+    # (first-party third_party/vmm_vhost stays included).
+    path_expression_exclusion: "vendor/.*"
+    path_expression_exclusion: "third_party/depot_tools(?:/.*)?"
+    path_expression_exclusion: "third_party/libslirp-rs(?:/.*)?"
+    path_expression_exclusion: "third_party/minijail(?:/.*)?"
+    path_expression_exclusion: "third_party/perfetto(?:/.*)?"
+  }
+
+  # Security pilot rules: guest-host trust boundary (allocations, arithmetic, panics).
+  capability_groups {
+    rules: ".agents/rules/security/guest-controlled-alloc-and-bounds.md"
+    rules: ".agents/rules/security/no-guest-triggerable-panic.md"
+
+    # Devices, storage, filesystem, media, GPU, USB, and network boundaries
+    path_expression: "(?:devices|fuse|disk|ext2|media|gpu_display|usb_util|net_util|io_uring)/.*\\.rs"
+    # Guest memory, hypervisor backends, async mem, and vhost-user IPC
+    path_expression: "(?:vm_memory|base|cros_async|hypervisor|vhost|third_party/vmm_vhost|swap)/.*\\.rs"
+    # Arch, boot, sysreg traps, and guest device-tree/ACPI parsers
+    path_expression: "(?:arch|x86_64|aarch64|aarch64_sys_reg|riscv64|kernel_loader|acpi_tables|cros_fdt)/.*\\.rs"
+    # Guest-facing resource allocators, control, and snapshot deserialization
+    path_expression: "(?:resources|vm_control|snapshot)/.*\\.rs"
+    # vCPU MMIO/PIO exit loop and GDB stub
+    path_expression: "src/crosvm/(?:gdb|sys/.*/vcpu)\\.rs"
+
+    # Exclude tests, benchmarks, examples, mocks, fuzzers, and generated bindings
+    path_expression_exclusion: "(?:.*/)?(?:tests|benches|examples|generated)/.*"
+    path_expression_exclusion: ".*/(?:tests?|mock|test_utils|fuzzing)\\.rs"
+    path_expression_exclusion: ".*(?:_tests?|bindings)\\.rs"
+    path_expression_exclusion: ".*_sys/.*"
+    path_expression_exclusion: "hypervisor/hypervisor_test_macro/.*"
+
+    # Panicking APIs and macros (.unwrap, .expect, panic!/unreachable!/todo!/unimplemented!)
+    content_patterns: "\\.unwrap\\(|\\.expect\\(|\\b(?:panic|unreachable|todo|unimplemented)!"
+    # Non-constant indexing/slicing (x[i], x[..n], x[10..n], map[&k]) and panicking slice ops
+    content_patterns: "[\\w)\\]]\\[(?:[^\\]0-9]|[0-9]+\\.\\.)|\\.(?:split_at(?:_mut)?|copy_from_slice)\\("
+    # Dynamic host allocations (excluding vec![_; literal]) and guest-memory reads
+    content_patterns: "::with_capacity\\(|reserve(?:_exact)?\\(|\\.resize(?:_with)?\\(|vec!\\[[^;\\]]+;\\s*[^\\s0-9\\]]|read_obj|available_bytes|MemoryMappingArena::new"
+    # Unchecked arithmetic (+, -, *, /, %, << and compound assignments) under overflow-checks=true
+    content_patterns: "[\\w)\\]] (?:[-+*/%]|<<)=? [\\w(]"
+  }
+
+  # Security pilot rule: unsafe soundness, pointer/atomic alignment, and volatile memory.
+  capability_groups {
+    rules: ".agents/rules/security/unsafe-soundness-and-alignment.md"
+    path_expression: ".*\\.rs"
+
+    # Exclude vendored and external third-party crates (keep third_party/vmm_vhost included)
+    path_expression_exclusion: "vendor/.*"
+    path_expression_exclusion: "third_party/depot_tools/.*"
+    path_expression_exclusion: "third_party/libslirp-rs/.*"
+    path_expression_exclusion: "third_party/minijail/.*"
+    path_expression_exclusion: "third_party/perfetto/.*"
+    # Exclude non-production tooling, fuzzers, end-to-end tests, and generated bindings
+    path_expression_exclusion: "(?:e2e_tests|fuzz|tools|audio_streams_conformance_test|prebuilts|proto_build_tools)/.*"
+    path_expression_exclusion: ".*_sys/.*"
+    path_expression_exclusion: "system_api/src/bindings/.*"
+    path_expression_exclusion: "hypervisor/hypervisor_test_macro/.*"
+    # Exclude tests, benchmarks, examples, mocks, and generated files
+    path_expression_exclusion: "(?:.*/)?(?:tests|benches|examples|generated)/.*"
+    path_expression_exclusion: ".*/(?:tests?|mock|test_utils|fuzzing)\\.rs"
+    path_expression_exclusion: ".*(?:_tests?|bindings)\\.rs"
+
+    # Direct unsafe blocks/fns/traits
+    content_patterns: "\\bunsafe\\b"
+    # Raw slice/pointer constructors and transmutes (including inside existing unsafe blocks)
+    content_patterns: "from_raw_parts|from_ptr|transmute"
+    # Free-function/ptr:: volatile reads/writes (excludes safe FileReadWriteVolatile .read_volatile)
+    content_patterns: "[^.\\w](?:read|write)_volatile\\("
+  }
+
+  # Meta rule guarding future ChAI knowledge-base rule quality and metadata scoping.
+  capability_groups {
+    rules: ".agents/rules/meta/keep-chai-rules-atomic-and-scoped.md"
+    path_expression: "\\.agents/rules/.*\\.md"
+    path_expression: "(?:.*/)?DIR_METADATA"
+    path_expression: "(?:.*/)?COMMON_METADATA"
+  }
+}

@@ -21,15 +21,13 @@ serving ChromeOS, Android, and Windows upstream-first (`ARCHITECTURE.md`,
 
 ## High-Value Focus Areas
 
-- **Untrusted guest boundary & `panic = 'abort'` DoS**: Treat all guest memory, virtqueue rings,
-  descriptor lengths, MMIO/PIO register writes, and FUSE/protocol fields as attacker-controlled.
-  `Cargo.toml` sets `[profile.release]` `panic = 'abort'` and `overflow-checks = true`, so any
-  guest-reachable panic, arithmetic overflow, or unbounded allocation crashes the device or VMM
-  process.
-- **Semantic `unsafe` soundness**: Verify actual memory-safety invariants—pointer and atomic
-  alignment (including guest-vs-host alignment), slice preconditions, lifetime validity, aliasing,
-  FFI variadic argument contracts, and `# Safety` documentation accuracy on `unsafe fn`. Do not flag
-  missing `// SAFETY:` comments (enforced by clippy).
+- **Untrusted guest boundary & cross-file security**: Treat guest memory, virtqueue rings and
+  descriptors, MMIO/PIO writes, and FUSE/vhost-user/protocol fields as attacker-controlled.
+  `[profile.release]` sets `panic = 'abort'` and `overflow-checks = true`, so guest-reachable
+  overflows, panics, or unbounded allocations cause host DoS. Focus on what single-line KB rules
+  miss: guest arithmetic outside KB-scoped crates, cross-function validation gaps, stored unchecked
+  guest values, double-fetches/TOCTOU, seccomp/minijail policy gaps, and cross-module or FFI
+  `unsafe` contracts (aliasing, lifetimes, variadics).
 - **Cross-platform & `sys/` isolation**: Follow
   `docs/book/src/contributing/style_guide_platform_specific_code.md`. Keep OS-specific code under
   `sys/{linux,windows}`, guard Unix/Android paths with
@@ -47,6 +45,12 @@ serving ChromeOS, Android, and Windows upstream-first (`ARCHITECTURE.md`,
   guest memory masking an unwritten `0` status byte, `Barrier::wait()` hiding memory-ordering bugs,
   early returns skipping later assertions, uninterruptible long sleeps, or Kani proofs that
   re-implement logic instead of calling production code).
+- **Commit intent vs. diff**: Flag verifiable contradictions between explicit commit-message claims
+  (e.g., "no functional change", "Linux only") and the diff, anchored to the offending code line
+  (never `/COMMIT_MSG`).
+- **Silent error swallowing**: Flag newly added `let _ =`, `.ok()`, or `unwrap_or_default()` only
+  when it hides an I/O, IPC, or guest-memory failure that corrupts state or breaks invariants (do
+  not flag `Drop`/teardown or best-effort event/IRQ signaling).
 
 ## Repository Invariants
 
