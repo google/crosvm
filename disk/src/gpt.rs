@@ -4,10 +4,8 @@
 
 //! Functions for writing GUID Partition Tables for use in a composite disk image.
 
-use std::convert::TryInto;
 use std::io;
 use std::io::Write;
-use std::num::TryFromIntError;
 
 use crc32fast::Hasher;
 use remain::sorted;
@@ -35,9 +33,6 @@ pub const GPT_END_SIZE: u64 = SECTOR_SIZE * 33;
 #[sorted]
 #[derive(ThisError, Debug)]
 pub enum Error {
-    /// The disk size was invalid (too large).
-    #[error("invalid disk size: {0}")]
-    InvalidDiskSize(TryFromIntError),
     /// There was an error writing data to one of the image files.
     #[error("failed to write data: {0}")]
     WritingData(io::Error),
@@ -62,9 +57,11 @@ pub fn write_protective_mbr(file: &mut impl Write, disk_size: u64) -> Result<(),
     let first_lba: u32 = 1;
     file.write_all(&first_lba.to_le_bytes())
         .map_err(Error::WritingData)?;
-    let number_of_sectors: u32 = (disk_size / SECTOR_SIZE)
-        .try_into()
-        .map_err(Error::InvalidDiskSize)?;
+    // Per the UEFI specification (Protective MBR Partition Record), SizeInLBA is set to the size
+    // of the disk in sectors minus one (since the protective partition starts at LBA 1), or
+    // 0xFFFFFFFF if the size is too large to be represented in 32 bits.
+    let number_of_sectors =
+        u32::try_from((disk_size / SECTOR_SIZE).saturating_sub(1)).unwrap_or(u32::MAX);
     file.write_all(&number_of_sectors.to_le_bytes())
         .map_err(Error::WritingData)?;
 
@@ -247,6 +244,46 @@ mod tests {
         write_protective_mbr(&mut buffer, 1000 * SECTOR_SIZE).unwrap();
 
         assert_eq!(buffer.len(), SECTOR_SIZE as usize);
+        // Partition type (0xEE = EFI GPT protective)
+        assert_eq!(buffer[450], 0xEE);
+        // StartingLBA = 1
+        assert_eq!(u32::from_le_bytes(buffer[454..458].try_into().unwrap()), 1);
+        // SizeInLBA = total_sectors - 1
+        assert_eq!(
+            u32::from_le_bytes(buffer[458..462].try_into().unwrap()),
+            999
+        );
+        // Boot signature
+        assert_eq!(&buffer[510..512], &[0x55, 0xAA]);
+    }
+
+    #[test]
+    fn protective_mbr_size_in_lba_boundaries() {
+        let cases = [
+            (0, 0),
+            (SECTOR_SIZE, 0),
+            (2 * SECTOR_SIZE, 1),
+            (u64::from(u32::MAX) * SECTOR_SIZE, u32::MAX - 1),
+            ((u64::from(u32::MAX) + 1) * SECTOR_SIZE, u32::MAX),
+            ((u64::from(u32::MAX) + 2) * SECTOR_SIZE, u32::MAX),
+            (4 * (1u64 << 40), u32::MAX),
+            (u64::MAX, u32::MAX),
+        ];
+
+        for (disk_size, expected_size_in_lba) in cases {
+            let mut buffer = vec![];
+            write_protective_mbr(&mut buffer, disk_size).unwrap();
+
+            assert_eq!(buffer.len(), SECTOR_SIZE as usize);
+            assert_eq!(buffer[450], 0xEE);
+            assert_eq!(u32::from_le_bytes(buffer[454..458].try_into().unwrap()), 1);
+            assert_eq!(
+                u32::from_le_bytes(buffer[458..462].try_into().unwrap()),
+                expected_size_in_lba,
+                "unexpected SizeInLBA for disk_size={disk_size}"
+            );
+            assert_eq!(&buffer[510..512], &[0x55, 0xAA]);
+        }
     }
 
     #[test]

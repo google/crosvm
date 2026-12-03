@@ -534,7 +534,7 @@ impl AsyncDisk for AsyncCompositeDiskFile {
             .read_to_mem(
                 file_offset - disk.offset + disk.file_offset,
                 mem,
-                mem_offsets.take_bytes(remaining_disk.try_into().unwrap()),
+                mem_offsets.take_bytes(remaining_disk.try_into().unwrap_or(usize::MAX)),
                 options,
             )
             .await
@@ -556,7 +556,7 @@ impl AsyncDisk for AsyncCompositeDiskFile {
             .write_from_mem(
                 file_offset - disk.offset + disk.file_offset,
                 mem,
-                mem_offsets.take_bytes(remaining_disk.try_into().unwrap()),
+                mem_offsets.take_bytes(remaining_disk.try_into().unwrap_or(usize::MAX)),
                 options,
             )
             .await?;
@@ -1659,6 +1659,199 @@ mod tests {
             &mut composite_image,
         );
         assert!(matches!(result, Err(Error::DuplicatePartitionLabel(label)) if label == "label"));
+    }
+
+    /// Creates a composite disk image larger than 2 TiB and verifies protective MBR clamping,
+    /// 64-bit GPT headers/entries, and async read/write on a >4 GiB component.
+    #[test]
+    fn create_composite_disk_over_2tib() {
+        const FOUR_TIB: u64 = 4 * (1u64 << 40);
+        const PART_PATTERN: [u8; 16] = [0xAB; 16];
+
+        let tmp_dir = tempfile::tempdir().unwrap();
+        let part1_path = tmp_dir.path().join("part1.img");
+        File::create(&part1_path).unwrap().set_len(4096).unwrap();
+
+        let zero_filler_path = tmp_dir.path().join("zero_filler.img");
+
+        let header_path = tmp_dir.path().join("header.img");
+        let mut header_image = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .open(&header_path)
+            .unwrap();
+        let footer_path = tmp_dir.path().join("footer.img");
+        let mut footer_image = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .open(&footer_path)
+            .unwrap();
+        let composite_path = tmp_dir.path().join("composite.img");
+        let mut composite_file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .open(&composite_path)
+            .unwrap();
+
+        create_composite_disk(
+            &[PartitionInfo {
+                label: "rootfs".to_string(),
+                path: part1_path,
+                partition_type: ImagePartitionType::LinuxFilesystem,
+                writable: true,
+                size: FOUR_TIB,
+                part_guid: None,
+            }],
+            &zero_filler_path,
+            &header_path,
+            &mut header_image,
+            &footer_path,
+            &mut footer_image,
+            &mut composite_file,
+        )
+        .unwrap();
+        drop(header_image);
+        drop(footer_image);
+
+        let ex = Executor::new().unwrap();
+        ex.run_until(async {
+            let disk = Box::new(
+                CompositeDiskFile::from_file(
+                    composite_file,
+                    DiskFileParams {
+                        path: composite_path,
+                        is_read_only: false,
+                        lock: false,
+                        ..Default::default()
+                    },
+                )
+                .unwrap(),
+            )
+            .to_async_disk(&ex)
+            .unwrap();
+
+            const FOOTER_PADDING: u64 =
+                GPT_END_SIZE.next_multiple_of(1 << PARTITION_SIZE_SHIFT) - GPT_END_SIZE;
+            let secondary_table_offset = GPT_BEGINNING_SIZE + FOUR_TIB + FOOTER_PADDING;
+            let expected_len = secondary_table_offset + GPT_END_SIZE;
+            assert_eq!(disk.get_len().unwrap(), expected_len);
+
+            // Protective MBR at LBA 0 must clamp SizeInLBA to u32::MAX.
+            let mut mbr = [0u8; SECTOR_SIZE as usize];
+            assert_eq!(
+                disk.read_double_buffered(0, &mut mbr[..]).await.unwrap(),
+                SECTOR_SIZE as usize
+            );
+            assert_eq!(mbr[450], 0xEE);
+            assert_eq!(u32::from_le_bytes(mbr[454..458].try_into().unwrap()), 1);
+            assert_eq!(
+                u32::from_le_bytes(mbr[458..462].try_into().unwrap()),
+                u32::MAX
+            );
+            assert_eq!(&mbr[510..512], &[0x55, 0xAA]);
+
+            // Primary and secondary GPT headers must encode full 64-bit LBAs beyond u32::MAX.
+            let header_offset = SECTOR_SIZE;
+            let footer_offset = expected_len - SECTOR_SIZE;
+            let mut header_bytes = [0u8; SECTOR_SIZE as usize];
+            let mut footer_bytes = [0u8; SECTOR_SIZE as usize];
+            assert_eq!(
+                disk.read_double_buffered(header_offset, &mut header_bytes[..])
+                    .await
+                    .unwrap(),
+                SECTOR_SIZE as usize
+            );
+            assert_eq!(
+                disk.read_double_buffered(footer_offset, &mut footer_bytes[..])
+                    .await
+                    .unwrap(),
+                SECTOR_SIZE as usize
+            );
+
+            let expected_backup_lba = expected_len / SECTOR_SIZE - 1;
+            let expected_first_usable_lba = GPT_BEGINNING_SIZE / SECTOR_SIZE;
+            let expected_last_usable_lba = secondary_table_offset / SECTOR_SIZE - 1;
+            assert!(expected_backup_lba > u64::from(u32::MAX));
+            assert!(expected_last_usable_lba > u64::from(u32::MAX));
+
+            assert_eq!(&header_bytes[0..8], b"EFI PART");
+            assert_eq!(
+                u64::from_le_bytes(header_bytes[24..32].try_into().unwrap()),
+                1
+            );
+            assert_eq!(
+                u64::from_le_bytes(header_bytes[32..40].try_into().unwrap()),
+                expected_backup_lba
+            );
+            assert_eq!(
+                u64::from_le_bytes(header_bytes[40..48].try_into().unwrap()),
+                expected_first_usable_lba
+            );
+            assert_eq!(
+                u64::from_le_bytes(header_bytes[48..56].try_into().unwrap()),
+                expected_last_usable_lba
+            );
+
+            assert_eq!(&footer_bytes[0..8], b"EFI PART");
+            assert_eq!(
+                u64::from_le_bytes(footer_bytes[24..32].try_into().unwrap()),
+                expected_backup_lba
+            );
+            assert_eq!(
+                u64::from_le_bytes(footer_bytes[32..40].try_into().unwrap()),
+                1
+            );
+            assert_eq!(
+                u64::from_le_bytes(footer_bytes[40..48].try_into().unwrap()),
+                expected_first_usable_lba
+            );
+            assert_eq!(
+                u64::from_le_bytes(footer_bytes[48..56].try_into().unwrap()),
+                expected_last_usable_lba
+            );
+
+            // Header and footer should be equal if we zero the pointers and CRCs.
+            header_bytes[16..20].fill(0);
+            header_bytes[24..40].fill(0);
+            footer_bytes[16..20].fill(0);
+            footer_bytes[24..40].fill(0);
+            assert_eq!(header_bytes, footer_bytes);
+
+            // Primary GPT partition entry 0 at LBA 2 must encode 64-bit first_lba and last_lba.
+            let mut entry_bytes = [0u8; GPT_PARTITION_ENTRY_SIZE as usize];
+            assert_eq!(
+                disk.read_double_buffered(2 * SECTOR_SIZE, &mut entry_bytes[..])
+                    .await
+                    .unwrap(),
+                GPT_PARTITION_ENTRY_SIZE as usize
+            );
+            let first_lba = u64::from_le_bytes(entry_bytes[32..40].try_into().unwrap());
+            let last_lba = u64::from_le_bytes(entry_bytes[40..48].try_into().unwrap());
+            assert_eq!(first_lba, expected_first_usable_lba);
+            assert_eq!(last_lba, (GPT_BEGINNING_SIZE + FOUR_TIB) / SECTOR_SIZE - 1);
+            assert!(last_lba > u64::from(u32::MAX));
+
+            // Async write and read on the >4 GiB component must succeed (also exercises
+            // take_bytes clamping on 32-bit targets).
+            assert_eq!(
+                disk.write_double_buffered(GPT_BEGINNING_SIZE, &PART_PATTERN)
+                    .await
+                    .unwrap(),
+                PART_PATTERN.len()
+            );
+            let mut part_head = [0u8; PART_PATTERN.len()];
+            assert_eq!(
+                disk.read_double_buffered(GPT_BEGINNING_SIZE, &mut part_head[..])
+                    .await
+                    .unwrap(),
+                PART_PATTERN.len()
+            );
+            assert_eq!(part_head, PART_PATTERN);
+        })
+        .unwrap();
     }
 
     #[test]
