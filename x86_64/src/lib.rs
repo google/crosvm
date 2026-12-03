@@ -72,8 +72,6 @@ use arch::VmImage;
 use base::debug;
 use base::info;
 use base::warn;
-#[cfg(any(target_os = "android", target_os = "linux"))]
-use base::AsRawDescriptors;
 use base::Event;
 use base::FileGetLen;
 use base::FileReadWriteAtVolatile;
@@ -102,7 +100,6 @@ use devices::PciInterruptPin;
 use devices::PciRoot;
 use devices::PciRootCommand;
 use devices::PciVirtualConfigMmio;
-use devices::Pflash;
 #[cfg(any(target_os = "android", target_os = "linux"))]
 use devices::ProxyDevice;
 use devices::Serial;
@@ -297,7 +294,7 @@ pub enum Error {
     #[error("failed to set up page tables: {0}")]
     SetupPageTables(regs::Error),
     #[error("failed to set up pflash: {0}")]
-    SetupPflash(anyhow::Error),
+    SetupPflash(arch::DeviceRegistrationError),
     #[error("failed to set up registers: {0}")]
     SetupRegs(regs::Error),
     #[error("failed to set up SMBIOS: {0}")]
@@ -1743,33 +1740,17 @@ impl X8664arch {
     ) -> Result<()> {
         let size = pflash_image.metadata().map_err(Error::LoadPflash)?.len();
         let start = FIRST_ADDR_PAST_32BITS - bios_size - size;
-        let pflash_image = Box::new(pflash_image);
-
-        #[cfg(any(target_os = "android", target_os = "linux"))]
-        let fds = pflash_image.as_raw_descriptors();
-
-        let pflash = Pflash::new(pflash_image, block_size).map_err(Error::SetupPflash)?;
-        let pflash: Arc<Mutex<dyn BusDevice>> = match jail {
-            #[cfg(any(target_os = "android", target_os = "linux"))]
-            Some(jail) => Arc::new(Mutex::new(
-                ProxyDevice::new(
-                    pflash,
-                    jail,
-                    fds,
-                    #[cfg(feature = "swap")]
-                    swap_controller,
-                )
-                .map_err(Error::CreateProxyDevice)?,
-            )),
-            #[cfg(windows)]
-            Some(_) => unreachable!(),
-            None => Arc::new(Mutex::new(pflash)),
-        };
-        mmio_bus
-            .insert(pflash, start, size)
-            .map_err(Error::InsertBus)?;
-
-        Ok(())
+        arch::setup_pflash(
+            pflash_image,
+            block_size,
+            start,
+            size,
+            mmio_bus,
+            jail,
+            #[cfg(feature = "swap")]
+            swap_controller,
+        )
+        .map_err(Error::SetupPflash)
     }
 
     /// Writes the command line string to the given memory slice.

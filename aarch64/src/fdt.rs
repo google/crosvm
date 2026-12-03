@@ -352,6 +352,19 @@ fn create_kvm_cpufreq_node(fdt: &mut Fdt) -> Result<()> {
     Ok(())
 }
 
+fn create_pflash_node(fdt: &mut Fdt, base: u64, size: u64, block_size: u32) -> Result<()> {
+    let flash_name = format!("flash@{base:x}");
+    let reg = [base, size];
+    let flash_node = fdt.root_mut().subnode_mut(&flash_name)?;
+    flash_node.set_prop("compatible", "cfi-flash")?;
+    flash_node.set_prop("reg", &reg)?;
+    // devices::Pflash::write only accepts 1-byte bus accesses and does not
+    // support CFI queries, so advertise erase-size explicitly.
+    flash_node.set_prop("bank-width", 1u32)?;
+    flash_node.set_prop("erase-size", block_size)?;
+    Ok(())
+}
+
 #[cfg(any(target_os = "android", target_os = "linux"))]
 fn get_pkvm_pviommu_ids(platform_dev_resources: &Vec<PlatformBusResources>) -> Result<Vec<u32>> {
     let mut ids = HashSet::new();
@@ -663,6 +676,7 @@ pub fn create_fdt(
     serial_devices: &[SerialDeviceInfo],
     virt_cpufreq_v2: bool,
     enable_nested: bool,
+    pflash_region: Option<(u64, u64, u32)>,
 ) -> Result<()> {
     let mut fdt = Fdt::new(&[]);
     let mut phandles_key_cache = Vec::new();
@@ -748,6 +762,9 @@ pub fn create_fdt(
     }
     create_vmwdt_node(&mut fdt, vmwdt_cfg, num_vcpus)?;
     create_kvm_cpufreq_node(&mut fdt)?;
+    if let Some((base, size, block_size)) = pflash_region {
+        create_pflash_node(&mut fdt, base, size, block_size)?;
+    }
     vm_generator(&mut fdt, &phandles)?;
     if vcpu_properties.values().any(|p| !p.frequencies.is_empty()) {
         if virt_cpufreq_v2 {
@@ -932,5 +949,21 @@ mod tests {
 
         let symbols = fdt.get_node("/__symbols__").unwrap();
         assert_eq!(symbols.get_prop::<String>(TEST_SYMBOL).unwrap(), TEST_PATH);
+    }
+
+    #[test]
+    fn pflash_node_cfi_flash_properties() {
+        for block_size in [4096u32, 0x1_0000] {
+            let mut fdt = Fdt::new(&[]);
+            create_pflash_node(&mut fdt, 0x0400_0000, 0x0008_4000, block_size).unwrap();
+            let node = fdt.get_node("/flash@4000000").unwrap();
+            assert_eq!(node.get_prop::<String>("compatible").unwrap(), "cfi-flash");
+            assert_eq!(
+                node.get_prop::<Vec<u64>>("reg").unwrap(),
+                vec![0x0400_0000, 0x0008_4000]
+            );
+            assert_eq!(node.get_prop::<u32>("bank-width").unwrap(), 1);
+            assert_eq!(node.get_prop::<u32>("erase-size").unwrap(), block_size);
+        }
     }
 }

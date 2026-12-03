@@ -48,6 +48,7 @@ use devices::PciDeviceError;
 use devices::PciInterruptPin;
 use devices::PciRoot;
 use devices::PciRootCommand;
+use devices::Pflash;
 use devices::PreferredIrq;
 #[cfg(any(target_os = "android", target_os = "linux"))]
 use devices::ProxyDevice;
@@ -656,7 +657,7 @@ pub trait LinuxArch {
         vcpu_ids: &mut Vec<usize>,
         dump_device_tree_blob: Option<PathBuf>,
         debugcon_jail: Option<Minijail>,
-        #[cfg(target_arch = "x86_64")] pflash_jail: Option<Minijail>,
+        #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))] pflash_jail: Option<Minijail>,
         #[cfg(target_arch = "x86_64")] fw_cfg_jail: Option<Minijail>,
         #[cfg(feature = "swap")] swap_controller: &mut Option<swap::SwapController>,
         guest_suspended_cvar: Option<Arc<(Mutex<bool>, Condvar)>>,
@@ -810,6 +811,9 @@ pub enum DeviceRegistrationError {
     /// Configure window size failed.
     #[error("failed to configure window size: {0}")]
     ConfigureWindowSize(PciDeviceError),
+    /// Unable to create a pflash device.
+    #[error("failed to create pflash device: {0}")]
+    CreatePflash(anyhow::Error),
     // Unable to create a pipe.
     #[error("failed to create pipe: {0}")]
     CreatePipe(base::Error),
@@ -1314,6 +1318,53 @@ pub fn generate_pci_root(
     Ok((root, pci_irqs, pid_labels, amls))
 }
 
+/// Creates a `Pflash` device backed by `pflash_image` and inserts it onto `mmio_bus` at
+/// `[start, start + size)`.
+pub fn setup_pflash(
+    pflash_image: File,
+    block_size: u32,
+    start: u64,
+    size: u64,
+    mmio_bus: &Bus,
+    jail: Option<Minijail>,
+    #[cfg(feature = "swap")] swap_controller: &mut Option<swap::SwapController>,
+) -> Result<(), DeviceRegistrationError> {
+    let pflash_image = Box::new(pflash_image);
+
+    #[cfg(any(target_os = "android", target_os = "linux"))]
+    let mut fds = pflash_image.as_raw_descriptors();
+    #[cfg(any(target_os = "android", target_os = "linux"))]
+    {
+        syslog::push_descriptors(&mut fds);
+        cros_tracing::push_descriptors!(&mut fds);
+        metrics::push_descriptors(&mut fds);
+    }
+
+    let pflash =
+        Pflash::new(pflash_image, block_size).map_err(DeviceRegistrationError::CreatePflash)?;
+    let pflash: Arc<Mutex<dyn BusDevice>> = match jail {
+        #[cfg(any(target_os = "android", target_os = "linux"))]
+        Some(jail) => Arc::new(Mutex::new(
+            ProxyDevice::new(
+                pflash,
+                jail,
+                fds,
+                #[cfg(feature = "swap")]
+                swap_controller,
+            )
+            .map_err(DeviceRegistrationError::ProxyDeviceCreation)?,
+        )),
+        #[cfg(windows)]
+        Some(_) => unreachable!(),
+        None => Arc::new(Mutex::new(pflash)),
+    };
+    mmio_bus
+        .insert(pflash, start, size)
+        .map_err(DeviceRegistrationError::MmioInsert)?;
+
+    Ok(())
+}
+
 /// Errors for image loading.
 #[sorted]
 #[derive(Error, Debug)]
@@ -1573,5 +1624,109 @@ mod tests {
         assert_eq!(addr, GuestAddress(0xBFFF_8000));
         assert_eq!(addr.offset() % TEST_ALIGN, 0);
         assert_eq!(size, TEST_IMAGE_SIZE as u32);
+    }
+
+    #[test]
+    fn setup_pflash_registers_and_reads_back() {
+        use std::io::Seek;
+        use std::io::SeekFrom;
+        use std::io::Write;
+
+        let size = 0x10000u64;
+        let base = 0x0400_0000u64;
+        let mut file = tempfile().unwrap();
+        file.set_len(size).unwrap();
+        let pattern = [0xdeu8, 0xad, 0xbe, 0xef];
+        file.seek(SeekFrom::Start(0x1000)).unwrap();
+        file.write_all(&pattern).unwrap();
+
+        let mmio_bus = Bus::new(devices::BusType::Mmio);
+        #[cfg(feature = "swap")]
+        let mut swap_controller = None;
+        setup_pflash(
+            file,
+            4096,
+            base,
+            size,
+            &mmio_bus,
+            None,
+            #[cfg(feature = "swap")]
+            &mut swap_controller,
+        )
+        .unwrap();
+
+        let mut got = [0u8; 4];
+        assert!(mmio_bus.read(base + 0x1000, &mut got));
+        assert_eq!(got, pattern);
+    }
+
+    #[test]
+    fn setup_pflash_rejects_invalid_block_size() {
+        let size = 0x10000u64;
+        let file = tempfile().unwrap();
+        file.set_len(size).unwrap();
+
+        let mmio_bus = Bus::new(devices::BusType::Mmio);
+        #[cfg(feature = "swap")]
+        let mut swap_controller = None;
+        let err = setup_pflash(
+            file,
+            0,
+            0x0400_0000,
+            size,
+            &mmio_bus,
+            None,
+            #[cfg(feature = "swap")]
+            &mut swap_controller,
+        )
+        .unwrap_err();
+        assert!(
+            matches!(err, DeviceRegistrationError::CreatePflash(_)),
+            "unexpected error: {err:?}"
+        );
+    }
+
+    #[test]
+    fn setup_pflash_rejects_mmio_overlap() {
+        let size = 0x10000u64;
+        let base = 0x0400_0000u64;
+        let first = tempfile().unwrap();
+        first.set_len(size).unwrap();
+        let second = tempfile().unwrap();
+        second.set_len(size).unwrap();
+
+        let mmio_bus = Bus::new(devices::BusType::Mmio);
+        #[cfg(feature = "swap")]
+        let mut swap_controller = None;
+        setup_pflash(
+            first,
+            4096,
+            base,
+            size,
+            &mmio_bus,
+            None,
+            #[cfg(feature = "swap")]
+            &mut swap_controller,
+        )
+        .unwrap();
+
+        let err = setup_pflash(
+            second,
+            4096,
+            base,
+            size,
+            &mmio_bus,
+            None,
+            #[cfg(feature = "swap")]
+            &mut swap_controller,
+        )
+        .unwrap_err();
+        assert!(
+            matches!(
+                err,
+                DeviceRegistrationError::MmioInsert(BusError::Overlap { .. })
+            ),
+            "unexpected error: {err:?}"
+        );
     }
 }

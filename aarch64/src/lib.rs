@@ -168,6 +168,9 @@ const AARCH64_PCI_CAM_SIZE_DEFAULT: u64 = 0x1000000;
 const AARCH64_PCI_MEM_BASE_DEFAULT: u64 = 0x2000000;
 // Default PCI mem size.
 const AARCH64_PCI_MEM_SIZE_DEFAULT: u64 = 0x2000000;
+// Programmable flash (pflash / UEFI NVRAM) MMIO window above default low PCI MMIO.
+const AARCH64_PFLASH_BASE: u64 = 0x4000000;
+const AARCH64_PFLASH_MAX_SIZE: u64 = 0x4000000;
 // Virtio devices start at SPI interrupt number 4
 const AARCH64_IRQ_BASE: u32 = 4;
 
@@ -315,6 +318,8 @@ pub enum Error {
     KernelLoadFailure(kernel_loader::Error),
     #[error("error loading Kernel from Elf image: {0}")]
     LoadElfKernel(kernel_loader::Error),
+    #[error("error loading pflash: {0}")]
+    LoadPflash(io::Error),
     #[error("failed to map arm pvtime memory: {0}")]
     MapPvtimeError(base::Error),
     #[error("missing power manager for assigned devices")]
@@ -323,6 +328,12 @@ pub enum Error {
     NestedVirtRequiresGicV3,
     #[error("ARM nested virtualization requested, but not supported by the host")]
     NestedVirtUnsupported,
+    #[error("invalid pflash image size {0:#x} (must be in 1..={1:#x})")]
+    PflashInvalidSize(u64, u64),
+    #[error("pflash region {0:?} overlaps PCI mem {1:?}")]
+    PflashOverlapsPciMem(AddressRange, AddressRange),
+    #[error("pflash is not supported for protected VMs")]
+    PflashUnsupportedInProtectedVm,
     #[error("pVM firmware could not be loaded: {0}")]
     PvmFwLoadFailure(base::Error),
     #[error("ramoops address is different from high_mmio_base: {0} vs {1}")]
@@ -351,6 +362,8 @@ pub enum Error {
     SetReg(base::Error),
     #[error("failed to set up guest memory: {0}")]
     SetupGuestMemory(GuestMemoryError),
+    #[error("failed to set up pflash: {0}")]
+    SetupPflash(arch::DeviceRegistrationError),
     #[error("this function isn't supported")]
     Unsupported,
     #[error("failed to initialize VCPU: {0}")]
@@ -548,6 +561,7 @@ impl arch::LinuxArch for AArch64 {
         vcpu_ids: &mut Vec<usize>,
         dump_device_tree_blob: Option<PathBuf>,
         _debugcon_jail: Option<Minijail>,
+        pflash_jail: Option<Minijail>,
         #[cfg(feature = "swap")] swap_controller: &mut Option<swap::SwapController>,
         _guest_suspended_cvar: Option<Arc<(Mutex<bool>, Condvar)>>,
         device_tree_overlays: Vec<DtbOverlay>,
@@ -875,6 +889,21 @@ impl arch::LinuxArch for AArch64 {
             )
             .map_err(Error::RegisterPci)?;
 
+        let pflash_region = if let Some(pflash_image) = components.pflash_image {
+            Some(Self::setup_pflash(
+                pflash_image,
+                components.pflash_block_size,
+                components.hv_cfg.protection_type,
+                arch_memory_layout.pci_mem,
+                &mmio_bus,
+                pflash_jail,
+                #[cfg(feature = "swap")]
+                swap_controller,
+            )?)
+        } else {
+            None
+        };
+
         let (vcpufreq_host_tube, vcpufreq_control_tube) =
             Tube::pair().map_err(Error::CreateTube)?;
         let vcpufreq_shared_tube = Arc::new(Mutex::new(vcpufreq_control_tube));
@@ -1073,6 +1102,7 @@ impl arch::LinuxArch for AArch64 {
             &serial_devices,
             components.virt_cpufreq_v2,
             enable_nested,
+            pflash_region,
         )
         .map_err(Error::CreateFdt)?;
 
@@ -1565,6 +1595,43 @@ impl AArch64 {
         VcpuInitAArch64 { regs }
     }
 
+    fn setup_pflash(
+        pflash_image: File,
+        block_size: u32,
+        protection_type: ProtectionType,
+        pci_mem: AddressRange,
+        mmio_bus: &Bus,
+        jail: Option<Minijail>,
+        #[cfg(feature = "swap")] swap_controller: &mut Option<swap::SwapController>,
+    ) -> Result<(u64, u64, u32)> {
+        if protection_type.isolates_memory() {
+            return Err(Error::PflashUnsupportedInProtectedVm);
+        }
+        let size = pflash_image.metadata().map_err(Error::LoadPflash)?.len();
+        if size == 0 || size > AARCH64_PFLASH_MAX_SIZE {
+            return Err(Error::PflashInvalidSize(size, AARCH64_PFLASH_MAX_SIZE));
+        }
+        // `size` is in 1..=AARCH64_PFLASH_MAX_SIZE here, so the end address cannot overflow.
+        let pflash_range =
+            AddressRange::from_start_and_end(AARCH64_PFLASH_BASE, AARCH64_PFLASH_BASE + size - 1);
+        if pflash_range.overlaps(pci_mem) {
+            return Err(Error::PflashOverlapsPciMem(pflash_range, pci_mem));
+        }
+        arch::setup_pflash(
+            pflash_image,
+            block_size,
+            AARCH64_PFLASH_BASE,
+            size,
+            mmio_bus,
+            jail,
+            #[cfg(feature = "swap")]
+            swap_controller,
+        )
+        .map_err(Error::SetupPflash)?;
+
+        Ok((AARCH64_PFLASH_BASE, size, block_size))
+    }
+
     /// Returns a mapping of `cpu_id`s to the output of `map_func` for online CPUs.
     fn collect_for_online_cpus<G, T>(
         map_func: G,
@@ -1806,5 +1873,207 @@ mod tests {
         let result = get_host_cpu_clusters_for_cluster_ids(cluster_ids)
             .expect("shouldn't fail to get clusters");
         assert_eq!(vec![CpuSet::new([0]), CpuSet::new([2, 3])], result);
+    }
+
+    fn pflash_test_file(name: &str, size: u64) -> File {
+        let path =
+            std::env::temp_dir().join(format!("crosvm_aarch64_{name}_{}.bin", std::process::id()));
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(&path)
+            .unwrap();
+        let _ = std::fs::remove_file(&path);
+        file.set_len(size).unwrap();
+        file
+    }
+
+    fn default_pci_mem() -> AddressRange {
+        AddressRange::from_start_and_size(
+            AARCH64_PCI_MEM_BASE_DEFAULT,
+            AARCH64_PCI_MEM_SIZE_DEFAULT,
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn setup_pflash_valid_adjacent_pci_mem_and_readback() {
+        use std::io::Seek;
+        use std::io::SeekFrom;
+        use std::io::Write;
+
+        let size = 0x10000u64;
+        let mut file = pflash_test_file("pflash_valid", size);
+        let pattern = [0xdeu8, 0xad, 0xbe, 0xef];
+        file.seek(SeekFrom::Start(0x1000)).unwrap();
+        file.write_all(&pattern).unwrap();
+
+        let mmio_bus = Bus::new(devices::BusType::Mmio);
+        #[cfg(feature = "swap")]
+        let mut swap_controller = None;
+        let region = AArch64::setup_pflash(
+            file,
+            4096,
+            ProtectionType::Unprotected,
+            default_pci_mem(),
+            &mmio_bus,
+            None,
+            #[cfg(feature = "swap")]
+            &mut swap_controller,
+        )
+        .unwrap();
+        assert_eq!(region, (AARCH64_PFLASH_BASE, size, 4096));
+
+        let mut got = [0u8; 4];
+        assert!(mmio_bus.read(AARCH64_PFLASH_BASE + 0x1000, &mut got));
+        assert_eq!(got, pattern);
+    }
+
+    fn setup_pflash_on_new_bus(
+        file: File,
+        block_size: u32,
+        pci_mem: AddressRange,
+    ) -> Result<(u64, u64, u32)> {
+        let mmio_bus = Bus::new(devices::BusType::Mmio);
+        #[cfg(feature = "swap")]
+        let mut swap_controller = None;
+        AArch64::setup_pflash(
+            file,
+            block_size,
+            ProtectionType::Unprotected,
+            pci_mem,
+            &mmio_bus,
+            None,
+            #[cfg(feature = "swap")]
+            &mut swap_controller,
+        )
+    }
+
+    #[test]
+    fn setup_pflash_accepts_max_size() {
+        // `set_len` creates a sparse file, so this does not allocate 64 MiB.
+        let file = pflash_test_file("pflash_max", AARCH64_PFLASH_MAX_SIZE);
+        let region = setup_pflash_on_new_bus(file, 4096, default_pci_mem()).unwrap();
+        assert_eq!(region, (AARCH64_PFLASH_BASE, AARCH64_PFLASH_MAX_SIZE, 4096));
+    }
+
+    #[test]
+    fn setup_pflash_rejects_protected_vms() {
+        let mmio_bus = Bus::new(devices::BusType::Mmio);
+        #[cfg(feature = "swap")]
+        let mut swap_controller = None;
+        for protection_type in [
+            ProtectionType::Protected,
+            ProtectionType::ProtectedWithCustomFirmware,
+            ProtectionType::ProtectedWithoutFirmware,
+        ] {
+            let file = pflash_test_file("pflash_protected", 0x10000);
+            let err = AArch64::setup_pflash(
+                file,
+                4096,
+                protection_type,
+                default_pci_mem(),
+                &mmio_bus,
+                None,
+                #[cfg(feature = "swap")]
+                &mut swap_controller,
+            )
+            .unwrap_err();
+            assert!(
+                matches!(err, Error::PflashUnsupportedInProtectedVm),
+                "expected PflashUnsupportedInProtectedVm for {protection_type:?}, got {err:?}"
+            );
+        }
+
+        let file = pflash_test_file("pflash_unprotected_fw", 0x10000);
+        let region = AArch64::setup_pflash(
+            file,
+            4096,
+            ProtectionType::UnprotectedWithFirmware,
+            default_pci_mem(),
+            &mmio_bus,
+            None,
+            #[cfg(feature = "swap")]
+            &mut swap_controller,
+        )
+        .unwrap();
+        assert_eq!(region, (AARCH64_PFLASH_BASE, 0x10000, 4096));
+    }
+
+    #[test]
+    fn setup_pflash_rejects_empty_file() {
+        let file = pflash_test_file("pflash_empty", 0);
+        let err = setup_pflash_on_new_bus(file, 4096, default_pci_mem()).unwrap_err();
+        assert!(
+            matches!(err, Error::PflashInvalidSize(0, AARCH64_PFLASH_MAX_SIZE)),
+            "unexpected error: {err:?}"
+        );
+    }
+
+    #[test]
+    fn setup_pflash_rejects_oversized_file() {
+        let oversized = AARCH64_PFLASH_MAX_SIZE + 4096;
+        let file = pflash_test_file("pflash_oversized", oversized);
+        let err = setup_pflash_on_new_bus(file, 4096, default_pci_mem()).unwrap_err();
+        assert!(
+            matches!(
+                err,
+                Error::PflashInvalidSize(size, AARCH64_PFLASH_MAX_SIZE) if size == oversized
+            ),
+            "unexpected error: {err:?}"
+        );
+    }
+
+    #[test]
+    fn setup_pflash_rejects_overlapping_pci_mem() {
+        let file = pflash_test_file("pflash_overlap", 0x10000);
+        let overlapping_pci_mem =
+            AddressRange::from_start_and_size(AARCH64_PCI_MEM_BASE_DEFAULT, 0x0300_0000).unwrap();
+        let err = setup_pflash_on_new_bus(file, 4096, overlapping_pci_mem).unwrap_err();
+        assert!(
+            matches!(err, Error::PflashOverlapsPciMem(_, _)),
+            "unexpected error: {err:?}"
+        );
+    }
+
+    #[test]
+    fn setup_pflash_rejects_one_byte_pci_mem_overlap() {
+        let file = pflash_test_file("pflash_overlap_one_byte", 0x10000);
+        // The last byte of this PCI mem range is the first byte of the pflash window.
+        let overlapping_pci_mem =
+            AddressRange::from_start_and_end(AARCH64_PCI_MEM_BASE_DEFAULT, AARCH64_PFLASH_BASE);
+        let err = setup_pflash_on_new_bus(file, 4096, overlapping_pci_mem).unwrap_err();
+        assert!(
+            matches!(err, Error::PflashOverlapsPciMem(_, _)),
+            "unexpected error: {err:?}"
+        );
+    }
+
+    #[test]
+    fn setup_pflash_propagates_zero_block_size_error() {
+        let file = pflash_test_file("pflash_zero_block_size", 0x10000);
+        let err = setup_pflash_on_new_bus(file, 0, default_pci_mem()).unwrap_err();
+        assert!(
+            matches!(
+                err,
+                Error::SetupPflash(arch::DeviceRegistrationError::CreatePflash(_))
+            ),
+            "unexpected error: {err:?}"
+        );
+    }
+
+    #[test]
+    fn setup_pflash_propagates_unaligned_image_size_error() {
+        let file = pflash_test_file("pflash_unaligned", 0x10000 + 1);
+        let err = setup_pflash_on_new_bus(file, 4096, default_pci_mem()).unwrap_err();
+        assert!(
+            matches!(
+                err,
+                Error::SetupPflash(arch::DeviceRegistrationError::CreatePflash(_))
+            ),
+            "unexpected error: {err:?}"
+        );
     }
 }
