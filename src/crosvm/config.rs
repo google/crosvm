@@ -214,6 +214,10 @@ pub struct VhostUserFrontendOption {
 
     /// Preferred PCI address
     pub pci_address: Option<PciAddress>,
+
+    /// Use a single prepared hypervisor mapping for GPU blob resources.
+    #[serde(default)]
+    pub fixed_blob_mapping: bool,
 }
 
 pub const DEFAULT_TOUCH_DEVICE_HEIGHT: u32 = 1024;

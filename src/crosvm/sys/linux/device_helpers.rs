@@ -286,6 +286,7 @@ pub fn create_vhost_user_frontend(
     opt: &VhostUserFrontendOption,
     connect_timeout_ms: Option<u64>,
     vm_evt_wrtube: base::SendTube,
+    has_vfio_gfx_device: bool,
 ) -> DeviceResult {
     let connection = if let Some(socket_fd) = safe_descriptor_from_path(&opt.socket)? {
         socket_fd
@@ -294,7 +295,7 @@ pub fn create_vhost_user_frontend(
     } else {
         vhost_user_connection(&opt.socket, connect_timeout_ms)?
     };
-    let dev = VhostUserFrontend::new(
+    let mut dev = VhostUserFrontend::new(
         opt.type_,
         virtio::base_features(protection_type),
         connection,
@@ -304,6 +305,18 @@ pub fn create_vhost_user_frontend(
         /* is_remote_backend= */ true,
     )
     .context("failed to set up vhost-user frontend")?;
+
+    if opt.type_ == virtio::DeviceType::Gpu && opt.fixed_blob_mapping {
+        if has_vfio_gfx_device {
+            debug!(
+                "vhost-user gpu fixed-blob-mapping disabled: not compatible with passthrough GPU"
+            );
+        } else {
+            dev.set_shared_memory_prepare_type(
+                virtio::SharedMemoryPrepareType::fixed_blob_mapping(),
+            );
+        }
+    }
 
     Ok(VirtioDeviceStub {
         dev: Box::new(dev),

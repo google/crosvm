@@ -2225,7 +2225,7 @@ pub struct RunCommand {
 
     #[argh(
         option,
-        arg_name = "[type=]TYPE,socket=SOCKET_PATH[,max-queue-size=NUM][,pci-address=ADDR]"
+        arg_name = "[type=]TYPE,socket=SOCKET_PATH[,max-queue-size=NUM][,pci-address=ADDR][,fixed-blob-mapping=BOOL]"
     )]
     /// comma separated key=value pairs for connecting to a
     /// vhost-user backend.
@@ -2234,6 +2234,8 @@ pub struct RunCommand {
     ///     socket=SOCKET_PATH - Path to vhost-user socket.
     ///     max-queue-size=NUM - Limit maximum queue size (must be a power of two).
     ///     pci-address=ADDR - Preferred PCI address, e.g. "00:01.0".
+    ///     fixed-blob-mapping=BOOL - Use a single prepared hypervisor mapping for GPU blob
+    ///         resources (forced on 64-bit hosts; disabled with passthrough GPU).
     pub vhost_user: Vec<VhostUserFrontendOption>,
 
     #[argh(option)]
