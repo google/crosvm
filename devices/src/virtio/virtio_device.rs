@@ -36,6 +36,30 @@ pub enum SharedMemoryPrepareType {
     DynamicPerMapping,
 }
 
+impl Default for SharedMemoryPrepareType {
+    fn default() -> Self {
+        // Default to lazy-prepare of a single memslot with explicit caching type.
+        Self::SingleMappingOnFirst {
+            cache_type: MemCacheType::CacheCoherent,
+            force: false,
+        }
+    }
+}
+
+impl SharedMemoryPrepareType {
+    pub fn fixed_blob_mapping() -> Self {
+        let cache_type = if cfg!(feature = "noncoherent-dma") {
+            MemCacheType::CacheNonCoherent
+        } else {
+            MemCacheType::CacheCoherent
+        };
+        Self::SingleMappingOnFirst {
+            cache_type,
+            force: true,
+        }
+    }
+}
+
 /// Trait for mapping memory into the device's shared memory region.
 pub trait SharedMemoryMapper: Send {
     /// Maps the given |source| into the shared memory region at |offset|.
@@ -206,11 +230,7 @@ pub trait VirtioDevice: Send {
     /// caching type should be setup lazily on first mapping request, or whether to dynamically
     /// setup a hypervisor mapping with every request's caching type.
     fn get_shared_memory_prepare_type(&mut self) -> SharedMemoryPrepareType {
-        // default to lazy-prepare of a single memslot with explicit caching type
-        SharedMemoryPrepareType::SingleMappingOnFirst {
-            cache_type: MemCacheType::CacheCoherent,
-            force: false,
-        }
+        SharedMemoryPrepareType::default()
     }
 
     /// Pause all processing.

@@ -45,7 +45,6 @@ use base::WorkerThread;
 use data_model::*;
 pub use gpu_display::EventDevice;
 use gpu_display::*;
-use hypervisor::MemCacheType;
 pub use parameters::AudioDeviceMode;
 pub use parameters::GpuParameters;
 use rutabaga_gfx::*;
@@ -1957,15 +1956,7 @@ impl VirtioDevice for Gpu {
 
     fn get_shared_memory_prepare_type(&mut self) -> SharedMemoryPrepareType {
         if self.fixed_blob_mapping {
-            let cache_type = if cfg!(feature = "noncoherent-dma") {
-                MemCacheType::CacheNonCoherent
-            } else {
-                MemCacheType::CacheCoherent
-            };
-            SharedMemoryPrepareType::SingleMappingOnFirst {
-                cache_type,
-                force: true,
-            }
+            SharedMemoryPrepareType::fixed_blob_mapping()
         } else {
             SharedMemoryPrepareType::DynamicPerMapping
         }
@@ -2240,6 +2231,8 @@ impl ResourceBridges {
 #[cfg(all(test, unix))]
 mod tests {
     use std::mem::offset_of;
+
+    use hypervisor::MemCacheType;
 
     use super::*;
 

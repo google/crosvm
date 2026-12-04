@@ -49,6 +49,7 @@ use crate::virtio::DeviceType;
 use crate::virtio::Interrupt;
 use crate::virtio::Queue;
 use crate::virtio::SharedMemoryMapper;
+use crate::virtio::SharedMemoryPrepareType;
 use crate::virtio::SharedMemoryRegion;
 use crate::virtio::VirtioDevice;
 use crate::PciAddress;
@@ -71,7 +72,7 @@ pub struct VhostUserFrontend {
     shmem_region: RefCell<Option<Option<SharedMemoryRegion>>>,
 
     queue_sizes: Vec<u16>,
-    expose_shmem_descriptors_with_viommu: bool,
+    shmem_prepare_type: SharedMemoryPrepareType,
     pci_address: Option<PciAddress>,
     vm_evt_wrtube: SendTube,
 
@@ -230,11 +231,19 @@ impl VhostUserFrontend {
             backend_req_handler,
             shmem_region: RefCell::new(None),
             queue_sizes,
-            expose_shmem_descriptors_with_viommu: device_type == DeviceType::Gpu,
+            shmem_prepare_type: if device_type == DeviceType::Gpu {
+                SharedMemoryPrepareType::DynamicPerMapping
+            } else {
+                SharedMemoryPrepareType::default()
+            },
             pci_address,
             vm_evt_wrtube,
             sent_queues: None,
         })
+    }
+
+    pub fn set_shared_memory_prepare_type(&mut self, prepare_type: SharedMemoryPrepareType) {
+        self.shmem_prepare_type = prepare_type;
     }
 
     fn set_mem_table(&mut self, mem: &GuestMemory) -> Result<()> {
@@ -569,7 +578,15 @@ impl VirtioDevice for VhostUserFrontend {
     }
 
     fn expose_shmem_descriptors_with_viommu(&self) -> bool {
-        self.expose_shmem_descriptors_with_viommu
+        self.device_type == DeviceType::Gpu
+            && matches!(
+                self.shmem_prepare_type,
+                SharedMemoryPrepareType::DynamicPerMapping
+            )
+    }
+
+    fn get_shared_memory_prepare_type(&mut self) -> SharedMemoryPrepareType {
+        self.shmem_prepare_type
     }
 
     fn virtio_sleep(&mut self) -> anyhow::Result<Option<BTreeMap<usize, Queue>>> {
