@@ -2211,7 +2211,7 @@ fn setup_vm_components(cfg: &Config) -> Result<VmComponents> {
         itmt: false,
         pvm_fw: None,
         pci_config: cfg.pci_config,
-        #[cfg(target_arch = "x86_64")]
+        #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
         smbios: cfg.smbios.clone(),
         smccc_trng: cfg.smccc_trng,
         #[cfg(target_arch = "x86_64")]

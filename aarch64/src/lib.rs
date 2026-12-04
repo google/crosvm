@@ -24,6 +24,7 @@ use arch::FdtPosition;
 use arch::GetSerialCmdlineError;
 use arch::MemoryRegionConfig;
 use arch::RunnableLinuxVm;
+use arch::SmbiosOptions;
 use arch::VcpuAffinity;
 use arch::VmComponents;
 use arch::VmImage;
@@ -1066,6 +1067,28 @@ impl arch::LinuxArch for AArch64 {
             timeout_sec: VMWDT_DEFAULT_TIMEOUT_SEC,
         };
 
+        // Destructure without `..` so that a new `SmbiosOptions` field must be handled here.
+        let SmbiosOptions {
+            bios_vendor,
+            bios_version,
+            manufacturer,
+            product_name,
+            serial_number,
+            uuid,
+            oem_strings,
+        } = &components.smbios;
+        if bios_vendor.is_some()
+            || bios_version.is_some()
+            || manufacturer.is_some()
+            || product_name.is_some()
+            || serial_number.is_some()
+            || uuid.is_some()
+        {
+            warn!(
+                "only --smbios oem-strings is supported on aarch64; ignoring other --smbios fields"
+            );
+        }
+
         fdt::create_fdt(
             AARCH64_FDT_MAX_SIZE as usize,
             &mem,
@@ -1103,6 +1126,7 @@ impl arch::LinuxArch for AArch64 {
             components.virt_cpufreq_v2,
             enable_nested,
             pflash_region,
+            oem_strings,
         )
         .map_err(Error::CreateFdt)?;
 

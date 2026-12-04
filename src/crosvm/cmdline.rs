@@ -35,7 +35,7 @@ use arch::MemoryRegionConfig;
 use arch::MteConfig;
 use arch::PciConfig;
 use arch::Pstore;
-#[cfg(target_arch = "x86_64")]
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 use arch::SmbiosOptions;
 use arch::VcpuAffinity;
 use argh::FromArgs;
@@ -1582,7 +1582,7 @@ pub struct RunCommand {
     /// don't use usb devices in the guest
     pub no_usb: Option<bool>,
 
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
     #[argh(option, arg_name = "OEM_STRING")]
     /// (DEPRECATED): Use --smbios.
     /// SMBIOS OEM string values to add to the DMI tables
@@ -2017,9 +2017,11 @@ pub struct RunCommand {
     /// as `slirp_capture_packets.pcap`
     pub slirp_capture_file: Option<String>,
 
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
     #[argh(option, arg_name = "key=val,...")]
     /// SMBIOS table configuration (DMI)
+    /// On aarch64, only `oem-strings` is exported (via FDT `/chosen/oem-strings`);
+    /// other fields are ignored.
     /// The fields are key=value pairs.
     ///  Valid keys are:
     ///     bios-vendor=STRING - BIOS vendor name.
@@ -3343,6 +3345,18 @@ impl TryFrom<RunCommand> for super::config::Config {
 
         cfg.pci_config = cmd.pci.unwrap_or_default();
 
+        #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+        {
+            cfg.smbios = cmd.smbios.unwrap_or_default();
+
+            if !cmd.oem_strings.is_empty() {
+                log::warn!(
+                    "`--oem-strings` is deprecated; use `--smbios oem-strings=[...]` instead."
+                );
+                cfg.smbios.oem_strings.extend_from_slice(&cmd.oem_strings);
+            }
+        }
+
         #[cfg(target_arch = "x86_64")]
         {
             cfg.break_linux_pci_config_io = cmd.break_linux_pci_config_io.unwrap_or_default();
@@ -3350,7 +3364,6 @@ impl TryFrom<RunCommand> for super::config::Config {
             cfg.force_s2idle = cmd.s2idle.unwrap_or_default();
             cfg.no_i8042 = cmd.no_i8042.unwrap_or_default();
             cfg.no_rtc = cmd.no_rtc.unwrap_or_default();
-            cfg.smbios = cmd.smbios.unwrap_or_default();
 
             if let Some(pci_start) = cmd.pci_start {
                 if cfg.pci_config.mem.is_some() {
@@ -3361,13 +3374,6 @@ impl TryFrom<RunCommand> for super::config::Config {
                     start: pci_start,
                     size: None,
                 });
-            }
-
-            if !cmd.oem_strings.is_empty() {
-                log::warn!(
-                    "`--oem-strings` is deprecated; use `--smbios oem-strings=[...]` instead."
-                );
-                cfg.smbios.oem_strings.extend_from_slice(&cmd.oem_strings);
             }
         }
 

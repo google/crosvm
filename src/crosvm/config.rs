@@ -21,7 +21,7 @@ use arch::FfaConfig;
 use arch::MteConfig;
 use arch::PciConfig;
 use arch::Pstore;
-#[cfg(target_arch = "x86_64")]
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 use arch::SmbiosOptions;
 #[cfg(target_arch = "aarch64")]
 use arch::SveConfig;
@@ -907,7 +907,7 @@ pub struct Config {
     pub simple_media_device: bool,
     #[cfg(any(feature = "slirp-ring-capture", feature = "slirp-debug"))]
     pub slirp_capture_file: Option<String>,
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
     pub smbios: SmbiosOptions,
     pub smccc_trng: bool,
     #[cfg(all(windows, feature = "audio"))]
@@ -1135,7 +1135,7 @@ impl Default for Config {
             simple_media_device: Default::default(),
             #[cfg(any(feature = "slirp-ring-capture", feature = "slirp-debug"))]
             slirp_capture_file: None,
-            #[cfg(target_arch = "x86_64")]
+            #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
             smbios: SmbiosOptions::default(),
             smccc_trng: false,
             #[cfg(all(windows, feature = "audio"))]
@@ -1448,7 +1448,7 @@ mod tests {
     use argh::FromArgs;
     use devices::PciClassCode;
     use devices::StubPciParameters;
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
     use uuid::uuid;
 
     use super::*;
@@ -2535,7 +2535,7 @@ mod tests {
         test_device_type("rtc", DeviceType::Rtc);
     }
 
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
     #[test]
     fn parse_smbios_uuid() {
         let opt: SmbiosOptions =
@@ -2546,6 +2546,29 @@ mod tests {
         );
 
         from_key_values::<SmbiosOptions>("uuid=zzzz").expect_err("expected error parsing uuid");
+    }
+
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    #[test]
+    fn parse_smbios_and_oem_strings_cmdline() {
+        let cfg = TryInto::<Config>::try_into(
+            crate::crosvm::cmdline::RunCommand::from_args(
+                &[],
+                &[
+                    "--smbios",
+                    "oem-strings=[key1=val1]",
+                    "--oem-strings",
+                    "key2=val2",
+                    "bzImage",
+                ],
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            cfg.smbios.oem_strings,
+            vec!["key1=val1".to_string(), "key2=val2".to_string()]
+        );
     }
 
     #[test]
