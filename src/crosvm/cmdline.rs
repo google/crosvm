@@ -1314,6 +1314,12 @@ pub struct RunCommand {
     ///         file for dynamically loading RO caches.
     pub gpu_render_server: Option<GpuRenderServerParameters>,
 
+    #[cfg(all(any(target_os = "android", target_os = "linux"), feature = "gpu"))]
+    #[argh(option, arg_name = "FD")]
+    /// (EXPERIMENTAL) File descriptor of a connected GPU render server socket.
+    /// Mutually exclusive with --gpu-render-server and --gpu-server-cgroup-path.
+    pub gpu_render_server_fd: Option<RawDescriptor>,
+
     #[cfg(all(unix, feature = "gpu"))]
     #[argh(option, arg_name = "PATH")]
     /// move all vGPU server threads to this Cgroup (default: nothing moves)
@@ -3259,6 +3265,7 @@ impl TryFrom<RunCommand> for super::config::Config {
             #[cfg(feature = "gpu")]
             {
                 cfg.gpu_render_server_parameters = cmd.gpu_render_server;
+                cfg.gpu_render_server_fd = cmd.gpu_render_server_fd;
             }
 
             if let Some(d) = cmd.seccomp_policy_dir {

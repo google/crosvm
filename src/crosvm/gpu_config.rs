@@ -45,6 +45,25 @@ pub(crate) fn fixup_gpu_options(
 }
 
 pub(crate) fn validate_gpu_config(cfg: &mut Config) -> Result<(), String> {
+    #[cfg(any(target_os = "android", target_os = "linux"))]
+    if cfg.gpu_render_server_fd.is_some() {
+        if cfg.gpu_render_server_parameters.is_some() {
+            return Err(
+                "`--gpu-render-server` and `--gpu-render-server-fd` cannot be used together"
+                    .to_string(),
+            );
+        }
+        if cfg.gpu_parameters.is_none() {
+            return Err("`--gpu-render-server-fd` requires `--gpu`".to_string());
+        }
+        if cfg.gpu_server_cgroup_path.is_some() {
+            return Err(
+                "`--gpu-render-server-fd` and `--gpu-server-cgroup-path` cannot be used together"
+                    .to_string(),
+            );
+        }
+    }
+
     if let Some(gpu_parameters) = cfg.gpu_parameters.as_mut() {
         if !gpu_parameters.pci_bar_size.is_power_of_two() {
             return Err(format!(
@@ -775,6 +794,45 @@ mod tests {
             let gpu_params = config.gpu_parameters.unwrap();
             assert_eq!(gpu_params.cache_path, Some("/some/path".into()));
             assert_eq!(gpu_params.cache_size, Some("50M".into()));
+        }
+    }
+
+    #[cfg(any(target_os = "android", target_os = "linux"))]
+    #[test]
+    fn parse_gpu_render_server_fd() {
+        let cfg: Config = crate::crosvm::cmdline::RunCommand::from_args(
+            &[],
+            &["--gpu", "", "--gpu-render-server-fd", "42", "/dev/null"],
+        )
+        .unwrap()
+        .try_into()
+        .unwrap();
+        assert_eq!(cfg.gpu_render_server_fd, Some(42));
+        assert!(cfg.gpu_render_server_parameters.is_none());
+
+        for invalid_args in [
+            &[
+                "--gpu",
+                "",
+                "--gpu-render-server",
+                "path=/some/path",
+                "--gpu-render-server-fd",
+                "42",
+                "/dev/null",
+            ][..],
+            &["--gpu-render-server-fd", "42", "/dev/null"][..],
+            &[
+                "--gpu",
+                "",
+                "--gpu-render-server-fd",
+                "42",
+                "--gpu-server-cgroup-path",
+                "/sys/fs/cgroup/gpu",
+                "/dev/null",
+            ][..],
+        ] {
+            let cmd = crate::crosvm::cmdline::RunCommand::from_args(&[], invalid_args).unwrap();
+            assert!(Config::try_from(cmd).is_err());
         }
     }
 }

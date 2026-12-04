@@ -77,6 +77,9 @@ pub(crate) use super::sys::HypervisorKind;
 cfg_if::cfg_if! {
     if #[cfg(any(target_os = "android", target_os = "linux"))] {
         #[cfg(feature = "gpu")]
+        use base::RawDescriptor;
+
+        #[cfg(feature = "gpu")]
         use crate::crosvm::sys::GpuRenderServerParameters;
 
         #[cfg(target_arch = "aarch64")]
@@ -820,6 +823,8 @@ pub struct Config {
     pub gpu_cgroup_path: Option<PathBuf>,
     #[cfg(feature = "gpu")]
     pub gpu_parameters: Option<GpuParameters>,
+    #[cfg(all(any(target_os = "android", target_os = "linux"), feature = "gpu"))]
+    pub gpu_render_server_fd: Option<RawDescriptor>,
     #[cfg(all(unix, feature = "gpu"))]
     pub gpu_render_server_parameters: Option<GpuRenderServerParameters>,
     #[cfg(all(unix, feature = "gpu"))]
@@ -1043,6 +1048,8 @@ impl Default for Config {
             gpu_backend_config: None,
             #[cfg(feature = "gpu")]
             gpu_parameters: None,
+            #[cfg(all(any(target_os = "android", target_os = "linux"), feature = "gpu"))]
+            gpu_render_server_fd: None,
             #[cfg(all(unix, feature = "gpu"))]
             gpu_render_server_parameters: None,
             #[cfg(all(unix, feature = "gpu"))]
