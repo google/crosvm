@@ -2203,13 +2203,7 @@ fn run_vm(
 
     #[cfg(feature = "gpu")]
     // Hold on to the render server jail so it keeps running until we exit run_vm()
-    let (_render_server_jail, render_server_fd) =
-        if let Some(parameters) = &cfg.gpu_render_server_parameters {
-            let (jail, fd) = start_gpu_render_server(&cfg, parameters)?;
-            (Some(ScopedMinijail(jail)), Some(fd))
-        } else {
-            (None, None)
-        };
+    let (_render_server_jail, render_server_fd) = setup_gpu_render_server(&cfg)?;
 
     let mut iommu_attached_endpoints: BTreeMap<u32, Arc<Mutex<Box<dyn MemoryMapperTrait>>>> =
         BTreeMap::new();

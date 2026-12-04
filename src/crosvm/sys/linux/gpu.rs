@@ -288,7 +288,7 @@ fn get_gpu_render_server_environment(
     Ok(env.iter().map(|(k, v)| format!("{k}={v}")).collect())
 }
 
-pub fn start_gpu_render_server(
+fn start_gpu_render_server(
     cfg: &Config,
     render_server_parameters: &GpuRenderServerParameters,
 ) -> Result<(Minijail, SafeDescriptor)> {
@@ -406,6 +406,17 @@ pub fn start_gpu_render_server(
     }
 
     Ok((jail, SafeDescriptor::from(client_socket)))
+}
+
+pub fn setup_gpu_render_server(
+    cfg: &Config,
+) -> Result<(Option<ScopedMinijail>, Option<SafeDescriptor>)> {
+    if let Some(parameters) = &cfg.gpu_render_server_parameters {
+        let (jail, fd) = start_gpu_render_server(cfg, parameters)?;
+        Ok((Some(ScopedMinijail(jail)), Some(fd)))
+    } else {
+        Ok((None, None))
+    }
 }
 
 #[cfg(test)]
