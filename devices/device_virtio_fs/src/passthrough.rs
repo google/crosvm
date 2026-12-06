@@ -52,6 +52,7 @@ use base::IntoRawDescriptor;
 use base::IoctlNr;
 use base::Protection;
 use base::RawDescriptor;
+use base::SafeDescriptor;
 use fuse::filesystem::Context;
 use fuse::filesystem::DirectoryIterator;
 use fuse::filesystem::Entry;
@@ -357,6 +358,12 @@ impl OpenedFile {
         let f = self.file.take().expect("must have a file");
         let _ = f.into_raw_descriptor();
     }
+}
+
+#[derive(Debug)]
+enum RootDir {
+    Path(String),
+    Fd(SafeDescriptor),
 }
 
 #[derive(Debug)]
@@ -898,8 +905,9 @@ pub struct PassthroughFs {
     //
     // However, Android's security model prevents crosvm from having the necessary SYS_ADMIN
     // capability for mount namespaces and pivot_root. This lack of isolation means that
-    // root_dir defaults to the path provided via "--shared-dir".
-    root_dir: String,
+    // root_dir defaults to the path provided via "--shared-dir", or a directory descriptor
+    // provided via "--shared-dir-fd".
+    root_dir: RootDir,
     allowlist: Option<Arc<RwLock<PathAllowlist>>>,
 }
 
@@ -984,7 +992,7 @@ impl PassthroughFs {
             xattr_paths: RwLock::new(Vec::new()),
             cfg,
             policy,
-            root_dir: "/".to_string(),
+            root_dir: RootDir::Path("/".to_string()),
             allowlist: None,
         };
 
@@ -1066,7 +1074,16 @@ impl PassthroughFs {
                 ));
             }
         };
-        self.root_dir = canonicalized_root.to_string_lossy().to_string();
+        self.root_dir = RootDir::Path(canonicalized_root.to_string_lossy().to_string());
+        Ok(())
+    }
+
+    pub fn set_root_dir_fd(&mut self, fd: SafeDescriptor) -> io::Result<()> {
+        let st = stat(&fd)?;
+        if (st.st_mode & libc::S_IFMT) != libc::S_IFDIR {
+            return Err(io::Error::from_raw_os_error(libc::ENOTDIR));
+        }
+        self.root_dir = RootDir::Fd(fd);
         Ok(())
     }
 
@@ -1075,8 +1092,10 @@ impl PassthroughFs {
     }
 
     pub fn keep_rds(&self) -> Vec<RawDescriptor> {
-        #[cfg_attr(not(feature = "arc_quota"), allow(unused_mut))]
         let mut keep_rds = vec![self.proc.as_raw_descriptor()];
+        if let RootDir::Fd(ref fd) = self.root_dir {
+            keep_rds.push(fd.as_raw_descriptor());
+        }
         #[cfg(feature = "arc_quota")]
         if let Some(fd) = self.dbus_fd {
             keep_rds.push(fd);
@@ -2475,12 +2494,23 @@ impl FileSystem for PassthroughFs {
     }
 
     fn init(&self, capable: FsOptions) -> io::Result<FsOptions> {
-        let root = CString::new(self.root_dir.clone())
-            .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
-
         let flags = libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC;
-        // SAFETY: this doesn't modify any memory and we check the return value.
-        let raw_descriptor = unsafe { libc::openat64(libc::AT_FDCWD, root.as_ptr(), flags) };
+        let raw_descriptor = match &self.root_dir {
+            RootDir::Path(path) => {
+                let root = CString::new(path.as_str())
+                    .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+                // SAFETY: this doesn't modify any memory and we check the return value.
+                unsafe { libc::openat64(libc::AT_FDCWD, root.as_ptr(), flags) }
+            }
+            RootDir::Fd(fd) => {
+                // Reopen "." relative to the inherited directory descriptor so `init()` obtains a
+                // fresh `O_RDONLY | O_DIRECTORY | O_CLOEXEC` file description (including when `fd`
+                // was opened with `O_PATH` or `init()` is called again after `destroy()`) without
+                // canonicalizing or resolving any host path.
+                // SAFETY: this doesn't modify any memory and we check the return value.
+                unsafe { libc::openat64(fd.as_raw_descriptor(), c".".as_ptr(), flags) }
+            }
+        };
         if raw_descriptor < 0 {
             return Err(io::Error::last_os_error());
         }
@@ -3351,6 +3381,16 @@ impl FileSystem for PassthroughFs {
         let data = self.find_inode(inode)?;
         self.policy.check_inode_usable(data.filetype)?;
 
+        #[cfg(feature = "fs_runtime_ugid_map")]
+        let root_dir = match &self.root_dir {
+            RootDir::Path(root_dir) => root_dir,
+            RootDir::Fd(_) => {
+                // Without a root_dir path we cannot validate the symlink target; return a raw
+                // OS error so FUSE replies with EINVAL rather than falling back to EIO.
+                return Err(io::Error::from_raw_os_error(libc::EINVAL));
+            }
+        };
+
         let mut buf = vec![0; libc::PATH_MAX as usize];
 
         // SAFETY: this will only modify the contents of `buf` and we check the return value.
@@ -3368,7 +3408,7 @@ impl FileSystem for PassthroughFs {
         #[cfg(feature = "fs_runtime_ugid_map")]
         {
             let link_target = Path::new(OsStr::from_bytes(&buf[..res as usize]));
-            if !link_target.starts_with(&self.root_dir) {
+            if !link_target.starts_with(root_dir) {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidInput,
                     "Symbolic link points outside of root_dir",
@@ -5790,5 +5830,154 @@ mod tests {
             libc::EILSEQ,
             "Should fail with EILSEQ for non-UTF8 name"
         );
+    }
+
+    fn open_dir_descriptor(path: &Path, flags: i32) -> SafeDescriptor {
+        let c_path = CString::new(path.to_str().unwrap()).unwrap();
+        // SAFETY: `c_path` is NUL-terminated and we check the return value.
+        let raw_fd = syscall!(unsafe {
+            libc::openat64(libc::AT_FDCWD, c_path.as_ptr(), flags | libc::O_CLOEXEC)
+        })
+        .unwrap();
+        // SAFETY: `raw_fd` was just opened above.
+        unsafe { SafeDescriptor::from_raw_descriptor(raw_fd) }
+    }
+
+    fn read_file_via_fs(fs: &PassthroughFs, ctx: Context, name: &CStr) -> Vec<u8> {
+        use std::io::Read;
+
+        let entry = fs.lookup(ctx, ROOT_ID, name).unwrap();
+        let (handle, _) = fs.open(ctx, entry.inode, libc::O_RDONLY as u32).unwrap();
+        let handle = handle.unwrap();
+        let mut buf = Vec::new();
+        {
+            let hd = fs.find_handle(handle, entry.inode).unwrap();
+            let mut file = hd.file.lock();
+            file.file_mut().read_to_end(&mut buf).unwrap();
+        }
+        fs.release(ctx, entry.inode, 0, handle, false, false, None)
+            .unwrap();
+        buf
+    }
+
+    #[test]
+    fn root_dir_fd_serves_renamed_directory_and_reinit() {
+        let lock = NamedLock::create(UNITTEST_LOCK_NAME).expect("create named lock");
+        let _guard = lock.lock().expect("acquire named lock");
+
+        let temp_dir = TempDir::new().unwrap();
+        let shared = temp_dir.path().join("shared");
+        let moved = temp_dir.path().join("moved");
+        let decoy = temp_dir.path().join("decoy");
+        std::fs::create_dir(&shared).unwrap();
+        std::fs::create_dir(&decoy).unwrap();
+        std::fs::write(shared.join("hello.txt"), b"original").unwrap();
+        std::fs::write(decoy.join("hello.txt"), b"decoy").unwrap();
+
+        let dir_fd = open_dir_descriptor(&shared, libc::O_RDONLY | libc::O_DIRECTORY);
+        let expected_fd = dir_fd.as_raw_descriptor();
+
+        let mut fs = PassthroughFs::new("tag", Default::default()).unwrap();
+        fs.set_root_dir_fd(dir_fd).unwrap();
+        assert!(fs.keep_rds().contains(&expected_fd));
+
+        // Replace the original path with a decoy directory before `init()`.
+        std::fs::rename(&shared, &moved).unwrap();
+        std::fs::rename(&decoy, &shared).unwrap();
+
+        let ctx = get_context();
+        fs.init(FsOptions::empty()).unwrap();
+        assert_eq!(read_file_via_fs(&fs, ctx, c"hello.txt"), b"original");
+        assert!(fs.lookup(ctx, ROOT_ID, c"..").is_err());
+
+        // Verify `destroy()` followed by a second `init()` still serves the original directory.
+        fs.destroy();
+        fs.init(FsOptions::empty()).unwrap();
+        assert_eq!(read_file_via_fs(&fs, ctx, c"hello.txt"), b"original");
+    }
+
+    #[test]
+    fn root_dir_fd_supports_o_path_directory() {
+        let lock = NamedLock::create(UNITTEST_LOCK_NAME).expect("create named lock");
+        let _guard = lock.lock().expect("acquire named lock");
+
+        let temp_dir = TempDir::new().unwrap();
+        std::fs::write(temp_dir.path().join("hello.txt"), b"o_path_ok").unwrap();
+
+        let dir_fd = open_dir_descriptor(temp_dir.path(), libc::O_PATH | libc::O_DIRECTORY);
+        let mut fs = PassthroughFs::new("tag", Default::default()).unwrap();
+        fs.set_root_dir_fd(dir_fd).unwrap();
+
+        let ctx = get_context();
+        fs.init(FsOptions::empty()).unwrap();
+        assert_eq!(read_file_via_fs(&fs, ctx, c"hello.txt"), b"o_path_ok");
+
+        let (dir_handle, _) = fs
+            .opendir(ctx, ROOT_ID, (libc::O_RDONLY | libc::O_DIRECTORY) as u32)
+            .unwrap();
+        fs.releasedir(ctx, ROOT_ID, 0, dir_handle.unwrap()).unwrap();
+    }
+
+    #[test]
+    fn root_dir_fd_rejects_non_directory() {
+        let lock = NamedLock::create(UNITTEST_LOCK_NAME).expect("create named lock");
+        let _guard = lock.lock().expect("acquire named lock");
+
+        let temp_dir = TempDir::new().unwrap();
+        let file_path = temp_dir.path().join("regular.txt");
+        std::fs::write(&file_path, b"not a dir").unwrap();
+
+        let target_dir = temp_dir.path().join("target_dir");
+        std::fs::create_dir(&target_dir).unwrap();
+        let symlink_path = temp_dir.path().join("dir_link");
+        std::os::unix::fs::symlink(&target_dir, &symlink_path).unwrap();
+
+        let mut fs = PassthroughFs::new("tag", Default::default()).unwrap();
+
+        let file_fd = open_dir_descriptor(&file_path, libc::O_RDONLY);
+        assert_eq!(
+            fs.set_root_dir_fd(file_fd).unwrap_err().raw_os_error(),
+            Some(libc::ENOTDIR)
+        );
+
+        let symlink_fd = open_dir_descriptor(&symlink_path, libc::O_PATH | libc::O_NOFOLLOW);
+        assert_eq!(
+            fs.set_root_dir_fd(symlink_fd).unwrap_err().raw_os_error(),
+            Some(libc::ENOTDIR)
+        );
+    }
+
+    #[cfg(feature = "fs_runtime_ugid_map")]
+    #[test]
+    fn root_dir_fd_readlink_fails_closed_with_ugid_map() {
+        let lock = NamedLock::create(UNITTEST_LOCK_NAME).expect("create named lock");
+        let _guard = lock.lock().expect("acquire named lock");
+
+        let temp_dir = TempDir::new().unwrap();
+        std::fs::write(temp_dir.path().join("hello.txt"), b"data").unwrap();
+        std::os::unix::fs::symlink("hello.txt", temp_dir.path().join("sym")).unwrap();
+
+        let ctx = get_context();
+
+        let dir_fd = open_dir_descriptor(temp_dir.path(), libc::O_RDONLY | libc::O_DIRECTORY);
+        let mut fs = PassthroughFs::new("tag", Default::default()).unwrap();
+        fs.set_root_dir_fd(dir_fd).unwrap();
+        fs.init(FsOptions::empty()).unwrap();
+        let entry = fs.lookup(ctx, ROOT_ID, c"sym").unwrap();
+        let err = fs.readlink(ctx, entry.inode).unwrap_err();
+        assert_eq!(err.raw_os_error(), Some(libc::EINVAL));
+
+        // Restricted policy takes precedence and returns EPERM.
+        let dir_fd = open_dir_descriptor(temp_dir.path(), libc::O_RDONLY | libc::O_DIRECTORY);
+        let restricted_cfg = Config {
+            policy: crate::config::SharePolicy::Restricted,
+            ..Default::default()
+        };
+        let mut fs = PassthroughFs::new("tag", restricted_cfg).unwrap();
+        fs.set_root_dir_fd(dir_fd).unwrap();
+        fs.init(FsOptions::empty()).unwrap();
+        let entry = fs.lookup(ctx, ROOT_ID, c"sym").unwrap();
+        let err = fs.readlink(ctx, entry.inode).unwrap_err();
+        assert_eq!(err.raw_os_error(), Some(libc::EPERM));
     }
 }

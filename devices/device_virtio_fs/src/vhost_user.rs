@@ -49,6 +49,11 @@ use crate::worker::Worker;
 
 const MAX_QUEUE_NUM: usize = 2; /* worker queue and high priority queue */
 
+pub(crate) enum SharedDir {
+    Path(String),
+    Fd(SafeDescriptor),
+}
+
 pub(crate) struct FsBackend {
     server: Arc<fuse::Server<PassthroughFs>>,
     tag: String,
@@ -186,7 +191,7 @@ impl FsBackend {
     #[allow(unused_variables)]
     pub fn new(
         tag: &str,
-        shared_dir: &str,
+        shared_dir: SharedDir,
         skip_pivot_root: bool,
         cfg: Option<Config>,
         allowlist_socket_fd: Option<RawDescriptor>,
@@ -210,11 +215,18 @@ impl FsBackend {
         let unmap_guest_memory_on_fork = false;
 
         // Use default passthroughfs config
-        #[allow(unused_mut)]
         let mut fs = PassthroughFs::new(tag, cfg)?;
-        #[cfg(feature = "fs_runtime_ugid_map")]
-        if skip_pivot_root {
-            fs.set_root_dir(shared_dir.to_string())?;
+        match shared_dir {
+            SharedDir::Path(shared_dir) =>
+            {
+                #[cfg(feature = "fs_runtime_ugid_map")]
+                if skip_pivot_root {
+                    fs.set_root_dir(shared_dir)?;
+                }
+            }
+            SharedDir::Fd(fd) => {
+                fs.set_root_dir_fd(fd)?;
+            }
         }
 
         let allowlist_socket_fd = allowlist_socket_fd.map(|fd| {
@@ -380,8 +392,14 @@ pub struct Options {
     /// the virtio-fs tag
     tag: String,
     #[argh(option, arg_name = "DIR")]
-    /// path to a directory to share
-    shared_dir: PathBuf,
+    /// path to a directory to share.
+    /// If this flag is set, --shared-dir-fd cannot be specified.
+    shared_dir: Option<PathBuf>,
+    #[argh(option, arg_name = "FD")]
+    /// file descriptor of a directory to share.
+    /// Requires --disable-sandbox and --skip-pivot-root=true.
+    /// If this flag is set, --shared-dir cannot be specified.
+    shared_dir_fd: Option<RawDescriptor>,
     #[argh(option, arg_name = "UIDMAP")]
     /// uid map to use
     uid_map: Option<String>,

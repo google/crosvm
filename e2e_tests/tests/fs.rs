@@ -481,3 +481,78 @@ fn vhost_user_fs_allowlist() {
     let resp: FsAllowlistResponse = parent_tube.recv().unwrap();
     assert!(matches!(resp, FsAllowlistResponse::Err(_)));
 }
+
+/// Tests serving an inherited directory descriptor directly via `--shared-dir-fd`.
+///
+/// Renames the shared directory and replaces its original path with a decoy directory before the
+/// guest mounts the share, confirming `crosvm device fs` serves the inherited directory FD
+/// directly across `FUSE_INIT`, `FUSE_DESTROY`, and remount.
+#[test]
+fn vhost_user_fs_shared_dir_fd() {
+    use std::fs::File;
+    use std::os::fd::AsRawFd;
+
+    let socket = NamedTempFile::new().unwrap();
+    let temp_dir = tempfile::tempdir().unwrap();
+    let shared_dir = temp_dir.path().join("shared");
+    let moved_dir = temp_dir.path().join("moved");
+    let decoy_dir = temp_dir.path().join("decoy");
+    std::fs::create_dir(&shared_dir).unwrap();
+    std::fs::create_dir(&decoy_dir).unwrap();
+    std::fs::write(shared_dir.join("original.txt"), "original data").unwrap();
+    std::fs::write(decoy_dir.join("original.txt"), "decoy data").unwrap();
+
+    let shared_dir_file = File::open(&shared_dir).unwrap();
+    let shared_dir_fd = shared_dir_file.as_raw_fd();
+
+    let uid = base::geteuid();
+    let gid = base::getegid();
+    let socket_path = socket.path().to_str().unwrap();
+    let tag = "fddir";
+    let cfg_arg = format!("policy=restricted,ugid_map='0 0 {uid} {gid} 7 /'");
+
+    let vu_config = VuConfig::new(CmdType::Device, "vhost-user-fs")
+        .extra_args(vec![
+            "fs".to_string(),
+            format!("--socket-path={socket_path}"),
+            format!("--shared-dir-fd={shared_dir_fd}"),
+            format!("--tag={tag}"),
+            format!("--cfg={cfg_arg}"),
+            "--disable-sandbox".to_string(),
+            "--skip-pivot-root=true".to_string(),
+        ])
+        .pass_fds(vec![shared_dir_fd]);
+
+    let _vu_device = VhostUserBackend::new(vu_config).unwrap();
+    drop(shared_dir_file);
+
+    // Swap the directory path with a decoy before the guest sends FUSE_INIT.
+    std::fs::rename(&shared_dir, &moved_dir).unwrap();
+    std::fs::rename(&decoy_dir, &shared_dir).unwrap();
+
+    let config = Config::new().with_vhost_user("fs", socket.path());
+    let mut vm = TestVm::new(config).unwrap();
+
+    let out = vm
+        .exec_in_guest(&format!(
+            "mount -t virtiofs {tag} /mnt && cat /mnt/original.txt"
+        ))
+        .unwrap();
+    assert_eq!(out.stdout.trim(), "original data");
+
+    vm.exec_in_guest("echo -n 'written from guest' > /mnt/guest.txt && sync")
+        .unwrap();
+    assert_eq!(
+        std::fs::read_to_string(moved_dir.join("guest.txt")).unwrap(),
+        "written from guest"
+    );
+    assert!(!shared_dir.join("guest.txt").exists());
+
+    // Unmount and remount to exercise FUSE_DESTROY followed by a second FUSE_INIT.
+    let out = vm
+        .exec_in_guest(&format!(
+            "umount /mnt && mount -t virtiofs {tag} /mnt && cat /mnt/guest.txt"
+        ))
+        .unwrap();
+    assert_eq!(out.stdout.trim(), "written from guest");
+}

@@ -11,6 +11,7 @@ use anyhow::bail;
 use anyhow::Context;
 use base::error;
 use base::linux::max_open_files;
+use base::safe_descriptor_from_cmdline_fd;
 use base::sys::wait_for_pid;
 use base::AsRawDescriptor;
 use base::AsRawDescriptors;
@@ -26,6 +27,7 @@ use minijail::Minijail;
 
 use crate::vhost_user::FsBackend;
 use crate::vhost_user::Options;
+use crate::vhost_user::SharedDir;
 
 fn default_uidmap() -> String {
     // SAFETY: trivially safe
@@ -39,10 +41,39 @@ fn default_gidmap() -> String {
     format!("{egid} {egid} 1")
 }
 
+fn resolve_shared_dir(opts: &Options) -> anyhow::Result<(SharedDir, Option<PathBuf>)> {
+    match (&opts.shared_dir, opts.shared_dir_fd) {
+        (Some(_), Some(_)) => {
+            bail!("--shared-dir and --shared-dir-fd cannot be used together");
+        }
+        (None, None) => {
+            bail!("either --shared-dir or --shared-dir-fd must be specified");
+        }
+        (Some(path), None) => {
+            let path_str = path
+                .to_str()
+                .context("failed to convert --shared-dir to UTF-8 string")?
+                .to_owned();
+            Ok((SharedDir::Path(path_str), Some(path.clone())))
+        }
+        (None, Some(raw_fd)) => {
+            if !opts.disable_sandbox || !opts.skip_pivot_root {
+                bail!("--shared-dir-fd requires --disable-sandbox and --skip-pivot-root=true");
+            }
+            if opts.fd == Some(raw_fd) {
+                bail!("--fd and --shared-dir-fd cannot refer to the same descriptor");
+            }
+            let fd = safe_descriptor_from_cmdline_fd(&raw_fd)
+                .context("failed to validate --shared-dir-fd")?;
+            Ok((SharedDir::Fd(fd), None))
+        }
+    }
+}
+
 #[allow(clippy::unnecessary_cast)]
 fn jail_and_fork(
     mut keep_rds: Vec<RawDescriptor>,
-    dir_path: PathBuf,
+    dir_path: Option<PathBuf>,
     uid: u32,
     gid: u32,
     uid_map: Option<String>,
@@ -56,11 +87,18 @@ fn jail_and_fork(
     // Create new minijail sandbox
     let jail = if disable_sandbox {
         if pivot_root {
-            create_base_minijail(dir_path.as_path(), limit)
+            let dir_path = dir_path.context("pivot_root requires --shared-dir")?;
+            create_base_minijail(dir_path.as_path(), limit)?
+        } else if let Some(dir_path) = dir_path {
+            create_base_minijail_without_pivot_root(dir_path.as_path(), limit)?
         } else {
-            create_base_minijail_without_pivot_root(dir_path.as_path(), limit)
-        }?
+            let mut j = Minijail::new().context("failed to jail device")?;
+            j.set_rlimit(libc::RLIMIT_NOFILE as i32, limit, limit)
+                .context("error setting max open files")?;
+            j
+        }
     } else {
+        let dir_path = dir_path.context("sandboxed fs device requires --shared-dir")?;
         let mut j: Minijail = Minijail::new()?;
 
         j.namespace_pids();
@@ -123,8 +161,10 @@ fn jail_and_fork(
 /// Returns an error if the given `args` is invalid or the device fails to run.
 #[allow(unused_mut)]
 pub fn start_device(mut opts: Options) -> anyhow::Result<()> {
+    let (shared_dir, jail_dir_path) = resolve_shared_dir(&opts)?;
+
     #[allow(unused_mut)]
-    let mut is_pivot_root_required = true;
+    let mut is_pivot_root_required = jail_dir_path.is_some();
     #[cfg(feature = "fs_runtime_ugid_map")]
     if let Some(ref mut cfg) = opts.cfg {
         if !cfg.ugid_map.is_empty() && (!opts.disable_sandbox || !opts.skip_pivot_root) {
@@ -151,9 +191,7 @@ pub fn start_device(mut opts: Options) -> anyhow::Result<()> {
 
     let mut fs_device = FsBackend::new(
         &opts.tag,
-        opts.shared_dir
-            .to_str()
-            .expect("Failed to convert opts.shared_dir to str()"),
+        shared_dir,
         opts.skip_pivot_root,
         opts.cfg,
         allowlist_listener_fd,
@@ -174,7 +212,7 @@ pub fn start_device(mut opts: Options) -> anyhow::Result<()> {
     metrics::push_descriptors(&mut keep_rds);
     let pid = jail_and_fork(
         keep_rds,
-        opts.shared_dir,
+        jail_dir_path,
         opts.uid,
         opts.gid,
         opts.uid_map,
@@ -217,4 +255,242 @@ pub fn start_device(mut opts: Options) -> anyhow::Result<()> {
         }
     };
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs::File;
+    use std::os::fd::AsRawFd;
+
+    use argh::FromArgs;
+    use base::FromRawDescriptor;
+    use base::SafeDescriptor;
+    use tempfile::TempDir;
+
+    use super::*;
+
+    fn dup_inheritable_fd(fd: RawDescriptor) -> SafeDescriptor {
+        // SAFETY: `fd` is an open descriptor owned by the caller for the duration of the call.
+        let dup_fd = unsafe { libc::fcntl(fd, libc::F_DUPFD, 0) };
+        assert!(
+            dup_fd >= 0,
+            "F_DUPFD failed: {}",
+            std::io::Error::last_os_error()
+        );
+        // SAFETY: `dup_fd` was just created by `F_DUPFD`.
+        unsafe { SafeDescriptor::from_raw_descriptor(dup_fd) }
+    }
+
+    #[test]
+    fn parse_shared_dir_options() {
+        let opts = Options::from_args(
+            &["fs"],
+            &[
+                "--tag",
+                "t",
+                "--socket-path",
+                "/tmp/s",
+                "--shared-dir",
+                "/tmp",
+            ],
+        )
+        .unwrap();
+        assert_eq!(opts.shared_dir, Some(PathBuf::from("/tmp")));
+        assert_eq!(opts.shared_dir_fd, None);
+
+        let opts_fd = Options::from_args(
+            &["fs"],
+            &[
+                "--tag",
+                "t",
+                "--socket-path",
+                "/tmp/s",
+                "--shared-dir-fd",
+                "42",
+                "--disable-sandbox",
+                "--skip-pivot-root",
+                "true",
+            ],
+        )
+        .unwrap();
+        assert_eq!(opts_fd.shared_dir, None);
+        assert_eq!(opts_fd.shared_dir_fd, Some(42));
+    }
+
+    #[test]
+    fn resolve_shared_dir_rejects_invalid_combinations() {
+        let cases: &[(&[&str], &str)] = &[
+            (
+                &["--tag", "t", "--socket-path", "/tmp/s"],
+                "either --shared-dir or --shared-dir-fd must be specified",
+            ),
+            (
+                &[
+                    "--tag",
+                    "t",
+                    "--socket-path",
+                    "/tmp/s",
+                    "--shared-dir",
+                    "/tmp",
+                    "--shared-dir-fd",
+                    "42",
+                    "--disable-sandbox",
+                    "--skip-pivot-root",
+                    "true",
+                ],
+                "--shared-dir and --shared-dir-fd cannot be used together",
+            ),
+            (
+                &[
+                    "--tag",
+                    "t",
+                    "--socket-path",
+                    "/tmp/s",
+                    "--shared-dir-fd",
+                    "42",
+                    "--skip-pivot-root",
+                    "true",
+                ],
+                "--shared-dir-fd requires --disable-sandbox and --skip-pivot-root=true",
+            ),
+            (
+                &[
+                    "--tag",
+                    "t",
+                    "--socket-path",
+                    "/tmp/s",
+                    "--shared-dir-fd",
+                    "42",
+                    "--disable-sandbox",
+                ],
+                "--shared-dir-fd requires --disable-sandbox and --skip-pivot-root=true",
+            ),
+            (
+                &[
+                    "--tag",
+                    "t",
+                    "--fd",
+                    "42",
+                    "--shared-dir-fd",
+                    "42",
+                    "--disable-sandbox",
+                    "--skip-pivot-root",
+                    "true",
+                ],
+                "--fd and --shared-dir-fd cannot refer to the same descriptor",
+            ),
+            (
+                &[
+                    "--tag",
+                    "t",
+                    "--socket-path",
+                    "/tmp/s",
+                    "--shared-dir-fd",
+                    "-1",
+                    "--disable-sandbox",
+                    "--skip-pivot-root",
+                    "true",
+                ],
+                "failed to validate --shared-dir-fd",
+            ),
+        ];
+
+        for &(args, expected) in cases {
+            let opts = Options::from_args(&["fs"], args).unwrap();
+            let err = resolve_shared_dir(&opts).err().expect("expected error");
+            assert!(
+                err.to_string().contains(expected),
+                "args={args:?}: expected {expected:?}, got {err:#}"
+            );
+        }
+    }
+
+    #[test]
+    fn resolve_shared_dir_fd_rejects_cloexec_and_non_directory() {
+        let temp_dir = TempDir::new().unwrap();
+
+        // A normal `File::open` sets `FD_CLOEXEC`, which `safe_descriptor_from_cmdline_fd` rejects.
+        let cloexec_dir = File::open(temp_dir.path()).unwrap();
+        let cloexec_fd_str = cloexec_dir.as_raw_fd().to_string();
+        let opts = Options::from_args(
+            &["fs"],
+            &[
+                "--tag",
+                "t",
+                "--socket-path",
+                "/tmp/s",
+                "--shared-dir-fd",
+                &cloexec_fd_str,
+                "--disable-sandbox",
+                "--skip-pivot-root",
+                "true",
+            ],
+        )
+        .unwrap();
+        assert!(resolve_shared_dir(&opts).is_err());
+
+        // An inheritable (non-CLOEXEC) regular file FD passes CLI validation, then fails in
+        // `FsBackend::new` (`set_root_dir_fd`) with `ENOTDIR`.
+        let file_path = temp_dir.path().join("file.txt");
+        std::fs::write(&file_path, b"x").unwrap();
+        let regular_file = File::open(&file_path).unwrap();
+        let inheritable_file = dup_inheritable_fd(regular_file.as_raw_fd());
+        let file_fd_str = inheritable_file.as_raw_descriptor().to_string();
+        let opts = Options::from_args(
+            &["fs"],
+            &[
+                "--tag",
+                "t",
+                "--socket-path",
+                "/tmp/s",
+                "--shared-dir-fd",
+                &file_fd_str,
+                "--disable-sandbox",
+                "--skip-pivot-root",
+                "true",
+            ],
+        )
+        .unwrap();
+        let (shared_dir, jail_dir_path) = resolve_shared_dir(&opts).unwrap();
+        assert!(jail_dir_path.is_none());
+        let err = FsBackend::new("t", shared_dir, true, None, None)
+            .err()
+            .expect("expected ENOTDIR");
+        let io_err = err.downcast_ref::<std::io::Error>().unwrap();
+        assert_eq!(io_err.raw_os_error(), Some(libc::ENOTDIR));
+    }
+
+    #[test]
+    fn resolve_shared_dir_fd_populates_keep_rds() {
+        let temp_dir = TempDir::new().unwrap();
+        let dir_file = File::open(temp_dir.path()).unwrap();
+        let inheritable_dir = dup_inheritable_fd(dir_file.as_raw_fd());
+        let dir_fd_str = inheritable_dir.as_raw_descriptor().to_string();
+
+        let opts = Options::from_args(
+            &["fs"],
+            &[
+                "--tag",
+                "t",
+                "--socket-path",
+                "/tmp/s",
+                "--shared-dir-fd",
+                &dir_fd_str,
+                "--disable-sandbox",
+                "--skip-pivot-root",
+                "true",
+            ],
+        )
+        .unwrap();
+        let (shared_dir, jail_dir_path) = resolve_shared_dir(&opts).unwrap();
+        assert!(jail_dir_path.is_none());
+        let dup_fd = match &shared_dir {
+            SharedDir::Fd(fd) => fd.as_raw_descriptor(),
+            SharedDir::Path(_) => panic!("expected SharedDir::Fd"),
+        };
+        assert_ne!(dup_fd, inheritable_dir.as_raw_descriptor());
+
+        let backend = FsBackend::new("t", shared_dir, true, None, None).unwrap();
+        assert!(backend.keep_rds.contains(&dup_fd));
+    }
 }
