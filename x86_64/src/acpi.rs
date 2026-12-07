@@ -99,6 +99,11 @@ const DSDT_REVISION: u8 = 6;
 const FADT_LEN: u32 = 276;
 const FADT_REVISION: u8 = 6;
 const FADT_MINOR_REVISION: u8 = 3;
+// FADT C-state latency sentinels (ACPI 6.3 §5.2.9): > 100 disables C2, > 1000 disables C3.
+const FADT_P_LVL2_LAT_UNSUPPORTED: u16 = 0x0FFF;
+const FADT_P_LVL3_LAT_UNSUPPORTED: u16 = 0x0FFF;
+// GenericAddress access_width encoding (ACPI 6.3 §5.2.3.2): 2 = 16-bit word access.
+const GAS_ACCESS_WIDTH_WORD: u8 = 2;
 // FADT flags
 const FADT_POWER_BUTTON: u32 = 1 << 4;
 const _FADT_SLEEP_BUTTON: u32 = 1 << 5;
@@ -124,6 +129,8 @@ const FADT_FIELD_PM_TMR_LEN: usize = 91;
 const FADT_FIELD_GPE0_BLK_LEN: usize = 92;
 const FADT_FIELD_GPE1_BLK_LEN: usize = 93;
 const FADT_FIELD_GPE1_BASE: usize = 94;
+const FADT_FIELD_P_LVL2_LAT: usize = 96;
+const FADT_FIELD_P_LVL3_LAT: usize = 98;
 const FADT_FIELD_RTC_DAY_ALARM: usize = 106;
 const FADT_FIELD_RTC_MONTH_ALARM: usize = 107;
 const FADT_FIELD_RTC_CENTURY: usize = 108;
@@ -279,11 +286,10 @@ fn write_facp_overrides(
     // PM1B Event Block Address (not supported)
     facp.write(FADT_FIELD_PM1B_EVENT_BLK_ADDR, 0u32);
 
-    // PM1A Control Block Address
-    facp.write(
-        FADT_FIELD_PM1A_CONTROL_BLK_ADDR,
-        pm_iobase + devices::acpi::ACPIPM_RESOURCE_EVENTBLK_LEN as u32,
-    );
+    // PM1A Control Block Address (shared with X_PM1A_CNT_BLK so legacy and extended FADT entries
+    // cannot drift).
+    let pm1a_cnt_addr = pm_iobase + devices::acpi::ACPIPM_RESOURCE_EVENTBLK_LEN as u32;
+    facp.write(FADT_FIELD_PM1A_CONTROL_BLK_ADDR, pm1a_cnt_addr);
 
     // PM1B Control Block Address (not supported)
     facp.write(FADT_FIELD_PM1B_CONTROL_BLK_ADDR, 0u32);
@@ -333,11 +339,20 @@ fn write_facp_overrides(
     // GPE1 Base (not supported)
     facp.write(FADT_FIELD_GPE1_BASE, 0u8);
 
-    // PM1A Extended Event Block Address (not supported)
+    // P_LVL2_LAT / P_LVL3_LAT: disable legacy P_BLK C2/C3 states (> 100 / > 1000) because crosvm
+    // does not emulate legacy C2/C3 ports, including for host-supplied FADTs.
+    facp.write(FADT_FIELD_P_LVL2_LAT, FADT_P_LVL2_LAT_UNSUPPORTED);
+    facp.write(FADT_FIELD_P_LVL3_LAT, FADT_P_LVL3_LAT_UNSUPPORTED);
+
+    // PM1A Extended Event Block Address (matches 32-bit PM1A_EVT_BLK)
     facp.write(
         FADT_FIELD_X_PM1A_EVENT_BLK_ADDR,
         GenericAddress {
-            ..Default::default()
+            _space_id: ADR_SPACE_SYSTEM_IO,
+            _bit_width: devices::acpi::ACPIPM_RESOURCE_EVENTBLK_LEN * 8,
+            _bit_offset: 0,
+            _access_width: GAS_ACCESS_WIDTH_WORD,
+            _address: pm_iobase.into(),
         },
     );
 
@@ -349,11 +364,15 @@ fn write_facp_overrides(
         },
     );
 
-    // PM1A Extended Control Block Address (not supported)
+    // PM1A Extended Control Block Address (matches 32-bit PM1A_CNT_BLK)
     facp.write(
         FADT_FIELD_X_PM1A_CONTROL_BLK_ADDR,
         GenericAddress {
-            ..Default::default()
+            _space_id: ADR_SPACE_SYSTEM_IO,
+            _bit_width: devices::acpi::ACPIPM_RESOURCE_CONTROLBLK_LEN * 8,
+            _bit_offset: 0,
+            _access_width: GAS_ACCESS_WIDTH_WORD,
+            _address: pm1a_cnt_addr.into(),
         },
     );
 
@@ -381,7 +400,8 @@ fn write_facp_overrides(
         },
     );
 
-    // GPE0 Extended Address (not supported)
+    // GPE0 Extended Address (intentionally zeroed: the 64-byte GPE0 block is 512 bits, which
+    // exceeds the GAS u8 bit_width field, so guests must use legacy 32-bit GPE0_BLK).
     facp.write(
         FADT_FIELD_X_GPE0_BLK_ADDR,
         GenericAddress {
@@ -762,6 +782,75 @@ mod tests {
         assert_eq!(
             facp.read::<u8>(FADT_FIELD_RTC_MONTH_ALARM),
             devices::cmos::RTC_REG_ALARM_MONTH
+        );
+    }
+
+    #[test]
+    fn facp_overrides_populate_x_pm1a_blocks() {
+        let mut facp = create_facp_table(9, false);
+        let pm_iobase: u32 = 0x600;
+        write_facp_overrides(
+            &mut facp,
+            GuestAddress(0xe0040),
+            GuestAddress(0xe0080),
+            pm_iobase,
+            0xcf9,
+            6,
+        );
+
+        // Concrete values pin the emitted FADT layout: a 4-byte PM1a event block and a 2-byte
+        // PM1a control block 4 bytes above it, both with 16-bit (2) GAS access width.
+        let x_evt: GenericAddress = facp.read(FADT_FIELD_X_PM1A_EVENT_BLK_ADDR);
+        assert_eq!(x_evt._space_id, ADR_SPACE_SYSTEM_IO);
+        assert_eq!(x_evt._bit_width, 32);
+        assert_eq!(x_evt._bit_offset, 0);
+        assert_eq!(x_evt._access_width, 2);
+        assert_eq!({ x_evt._address }, u64::from(pm_iobase));
+        assert_eq!(facp.read::<u32>(FADT_FIELD_PM1A_EVENT_BLK_ADDR), pm_iobase);
+
+        let x_cnt: GenericAddress = facp.read(FADT_FIELD_X_PM1A_CONTROL_BLK_ADDR);
+        assert_eq!(x_cnt._space_id, ADR_SPACE_SYSTEM_IO);
+        assert_eq!(x_cnt._bit_width, 16);
+        assert_eq!(x_cnt._bit_offset, 0);
+        assert_eq!(x_cnt._access_width, 2);
+        assert_eq!({ x_cnt._address }, u64::from(pm_iobase + 4));
+        assert_eq!(
+            facp.read::<u32>(FADT_FIELD_PM1A_CONTROL_BLK_ADDR),
+            pm_iobase + 4
+        );
+
+        // X_GPE0_BLK stays zeroed: the 64-byte GPE0 block does not fit a GAS u8 bit width.
+        let x_gpe0: GenericAddress = facp.read(FADT_FIELD_X_GPE0_BLK_ADDR);
+        assert_eq!(x_gpe0.as_bytes(), GenericAddress::default().as_bytes());
+
+        // Legacy C2/C3 latencies are forced above 100 / 1000 on both synthesized and
+        // host-supplied (including 116-byte ACPI 1.0) FADTs.
+        let p_lvl2_lat = facp.read::<u16>(FADT_FIELD_P_LVL2_LAT);
+        let p_lvl3_lat = facp.read::<u16>(FADT_FIELD_P_LVL3_LAT);
+        assert_eq!(p_lvl2_lat, 0x0FFF);
+        assert!(p_lvl2_lat > 100);
+        assert_eq!(p_lvl3_lat, 0x0FFF);
+        assert!(p_lvl3_lat > 1000);
+
+        let mut host_facp = SDT::new(*b"FACP", 116, 1, *b"HOSTID", *b"HOSTFADT", 1);
+        host_facp.write(FADT_FIELD_P_LVL2_LAT, 10u16);
+        host_facp.write(FADT_FIELD_P_LVL3_LAT, 100u16);
+        write_facp_overrides(
+            &mut host_facp,
+            GuestAddress(0xe0040),
+            GuestAddress(0xe0080),
+            pm_iobase,
+            0xcf9,
+            6,
+        );
+        assert_eq!(host_facp.read::<u16>(FADT_FIELD_P_LVL2_LAT), 0x0FFF);
+        assert_eq!(host_facp.read::<u16>(FADT_FIELD_P_LVL3_LAT), 0x0FFF);
+        assert_eq!(
+            host_facp
+                .as_slice()
+                .iter()
+                .fold(0u8, |acc, &b| acc.wrapping_add(b)),
+            0
         );
     }
 }
