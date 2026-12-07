@@ -143,7 +143,8 @@ impl ACPIPMResource {
         let pm1 = Pm1Resource {
             status: 0,
             enable: 0,
-            control: 0,
+            // ACPI 6.3 §4.8.4.2.1: with SMI_CMD=0 (no SMM), ACPI mode is active out of reset.
+            control: BITMASK_PM1CNT_SCI_EN,
             suspend_tube: suspend_tube.clone(),
             rtc_clear_evt: None,
         };
@@ -197,7 +198,9 @@ impl Suspendable for ACPIPMResource {
             let mut pm1 = self.pm1.lock();
             pm1.status = acpi_snapshot.pm1.status;
             pm1.enable = acpi_snapshot.pm1.enable;
-            pm1.control = acpi_snapshot.pm1.control;
+            // Snapshots taken before SCI_EN was initialized serialized PM1_CONTROL without it;
+            // SCI_EN is hardware-owned and always set because crosvm advertises SMI_CMD=0.
+            pm1.control = acpi_snapshot.pm1.control | BITMASK_PM1CNT_SCI_EN;
         }
         {
             let mut gpe0 = self.gpe0.lock();
@@ -371,6 +374,7 @@ const BITSHIFT_PM1_PWRBTN: u16 = 8;
 const BITSHIFT_PM1_SLPBTN: u16 = 9;
 const BITSHIFT_PM1_RTC: u16 = 10;
 
+const BITMASK_PM1CNT_SCI_EN: u16 = 0x0001;
 const BITMASK_PM1CNT_SLEEP_ENABLE: u16 = 0x2000;
 const BITMASK_PM1CNT_WAKE_STATUS: u16 = 0x8000;
 
@@ -634,7 +638,10 @@ impl BusDevice for ACPIPMResource {
                         ),
                     }
                 }
-                pm1.control = val & !BITMASK_PM1CNT_SLEEP_ENABLE;
+                // SCI_EN is hardware-owned per ACPI 6.3 §4.8.4.2.1; since crosvm advertises
+                // SMI_CMD=0 (no SMM), keep SCI_EN set across guest writes that do not
+                // read-modify-write bit 0.
+                pm1.control = (val & !BITMASK_PM1CNT_SLEEP_ENABLE) | BITMASK_PM1CNT_SCI_EN;
 
                 // Re-trigger PM & GPEs in case there is a pending wakeup that should
                 // override us just having gone to sleep.
@@ -756,6 +763,76 @@ mod tests {
             let mut pm1 = acpi.pm1.lock();
             pm1.enable += 1;
         }
+    }
+
+    #[test]
+    fn pm1_control_initializes_sci_en_and_handles_s1_s5() {
+        let (suspend_send, suspend_recv) = Tube::directional_pair().unwrap();
+        let (exit_send, exit_recv) = Tube::directional_pair().unwrap();
+        let mut acpi =
+            ACPIPMResource::new(get_irq_evt(), Arc::new(Mutex::new(suspend_send)), exit_send);
+        let pm1_cnt_info = BusAccessInfo {
+            offset: PM1_CONTROL as u64,
+            address: PM1_CONTROL as u64,
+            id: 0,
+        };
+        let mut val = [0u8; 2];
+        acpi.read(pm1_cnt_info, &mut val);
+        assert_eq!(
+            u16::from_ne_bytes(val) & BITMASK_PM1CNT_SCI_EN,
+            BITMASK_PM1CNT_SCI_EN
+        );
+
+        // S1 suspend write without SCI_EN still triggers suspend, clears write-only SLP_EN, and
+        // preserves hardware-owned SCI_EN.
+        let s1_val = SLEEP_TYPE_S1 | BITMASK_PM1CNT_SLEEP_ENABLE;
+        acpi.write(pm1_cnt_info, &s1_val.to_ne_bytes());
+        assert!(suspend_recv.recv::<bool>().unwrap());
+        acpi.read(pm1_cnt_info, &mut val);
+        assert_eq!(
+            u16::from_ne_bytes(val),
+            SLEEP_TYPE_S1 | BITMASK_PM1CNT_SCI_EN
+        );
+
+        // S5 poweroff write without SCI_EN still triggers VmEventType::Exit, clears SLP_EN, and
+        // preserves hardware-owned SCI_EN.
+        let s5_val = SLEEP_TYPE_S5 | BITMASK_PM1CNT_SLEEP_ENABLE;
+        acpi.write(pm1_cnt_info, &s5_val.to_ne_bytes());
+        assert!(matches!(
+            exit_recv.recv::<VmEventType>().unwrap(),
+            VmEventType::Exit
+        ));
+        acpi.read(pm1_cnt_info, &mut val);
+        assert_eq!(
+            u16::from_ne_bytes(val),
+            SLEEP_TYPE_S5 | BITMASK_PM1CNT_SCI_EN
+        );
+    }
+
+    #[test]
+    fn pm1_control_restore_keeps_sci_en_for_snapshot_without_it() {
+        let new_acpi = || {
+            ACPIPMResource::new(
+                get_irq_evt(),
+                Arc::new(Mutex::new(get_send_tube())),
+                get_send_tube(),
+            )
+        };
+        // Snapshots taken before SCI_EN was initialized serialized PM1_CONTROL as 0.
+        let mut old = new_acpi();
+        old.pm1.lock().control = 0;
+        let snapshot = old.snapshot().unwrap();
+
+        let mut acpi = new_acpi();
+        acpi.restore(snapshot).unwrap();
+        let pm1_cnt_info = BusAccessInfo {
+            offset: PM1_CONTROL as u64,
+            address: PM1_CONTROL as u64,
+            id: 0,
+        };
+        let mut val = [0u8; 2];
+        acpi.read(pm1_cnt_info, &mut val);
+        assert_eq!(u16::from_ne_bytes(val), BITMASK_PM1CNT_SCI_EN);
     }
 
     suspendable_tests!(
