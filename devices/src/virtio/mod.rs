@@ -146,6 +146,7 @@ pub enum DeviceType {
     Tpm,
     Pvclock,
     Media,
+    Rtc,
     VendorDevice(u32),
 }
 
@@ -177,6 +178,7 @@ impl DeviceType {
             DeviceType::Tpm => virtio_ids::VIRTIO_ID_TPM,
             DeviceType::Pvclock => virtio_ids::VIRTIO_ID_PVCLOCK,
             DeviceType::Media => virtio_ids::VIRTIO_ID_MEDIA,
+            DeviceType::Rtc => virtio_ids::VIRTIO_ID_CLOCK,
             DeviceType::VendorDevice(id) => *id,
         }
     }
@@ -209,6 +211,7 @@ impl DeviceType {
             DeviceType::Tpm => 1,           // request queue
             DeviceType::Pvclock => 1,       // request queue
             DeviceType::Media => 2,         // commandq, eventq
+            DeviceType::Rtc => 1,           // request queue
             DeviceType::VendorDevice(_) => unimplemented!("vhost-user frontend is not supported"),
         }
     }
@@ -246,6 +249,7 @@ impl std::fmt::Display for DeviceType {
             DeviceType::Mac80211HwSim => write!(f, "mac80211-hwsim"),
             DeviceType::Scmi => write!(f, "scmi"),
             DeviceType::Media => write!(f, "media"),
+            DeviceType::Rtc => write!(f, "rtc"),
             DeviceType::VendorDevice(id) => write!(f, "vendor-device-{}", id),
         }
     }

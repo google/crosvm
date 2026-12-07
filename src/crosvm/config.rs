@@ -2532,6 +2532,7 @@ mod tests {
         test_device_type("wl", DeviceType::Wl);
         test_device_type("tpm", DeviceType::Tpm);
         test_device_type("pvclock", DeviceType::Pvclock);
+        test_device_type("rtc", DeviceType::Rtc);
     }
 
     #[cfg(target_arch = "x86_64")]
