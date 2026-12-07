@@ -4,7 +4,7 @@
 
 mod edid;
 mod parameters;
-mod protocol;
+pub(crate) mod protocol;
 mod snapshot;
 mod virtio_gpu;
 
