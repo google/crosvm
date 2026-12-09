@@ -633,6 +633,31 @@ impl<'a> VolatileSlice<'a> {
         Ok(())
     }
 
+    /// Atomically stores `val` as a `u32` at `offset` with the given memory `order`.
+    ///
+    /// Returns [`VolatileMemoryError::Overflow`] or [`VolatileMemoryError::OutOfBounds`] if
+    /// `[offset, offset + 4)` exceeds `self`, or [`VolatileMemoryError::Misaligned`] if the
+    /// resulting host pointer is not aligned for `AtomicU32`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `order` is [`Ordering::Acquire`] or [`Ordering::AcqRel`], like
+    /// [`AtomicU32::store`](std::sync::atomic::AtomicU32::store).
+    #[inline]
+    pub fn store_atomic_u32(&self, val: u32, offset: usize, order: Ordering) -> Result<()> {
+        let ptr = self.checked_aligned_ptr::<std::sync::atomic::AtomicU32>(offset)?;
+        // SAFETY: `checked_aligned_ptr` verified that `ptr` is within `self` and aligned for
+        // `AtomicU32`. `VolatileSlice` permits no `&mut`, and `AtomicU32` allows mutation through
+        // `&`, so the reference does not alias a `&mut`. Other threads, other processes, or the
+        // guest may access the same bytes concurrently with non-atomic or differently sized
+        // accesses. That would be a data race, which we accept as for the other accessors on this
+        // type: the access is still a single aligned hardware store, so a race can only affect the
+        // values others read.
+        let atomic = unsafe { &*ptr };
+        atomic.store(val, order);
+        Ok(())
+    }
+
     /// Writes an object at the specified offset using volatile writes.
     /// Returns Ok(()) if the object fits, or Err if it extends past the end.
     ///
@@ -1386,6 +1411,69 @@ mod tests {
                 .unwrap(),
             0xBEEF
         );
+    }
+
+    #[test]
+    fn atomic_u32_store_and_errors() {
+        #[repr(align(8))]
+        struct AlignedBuf([u8; 16]);
+
+        let mut buf = AlignedBuf([0xA5; 16]);
+        {
+            let slice = VolatileSlice::new(&mut buf.0);
+            let base_addr = slice.as_ptr() as usize;
+
+            // Zero offset and exact end-of-slice round trips.
+            slice
+                .store_atomic_u32(0x1234_5678, 0, Ordering::Relaxed)
+                .unwrap();
+            assert_eq!(slice.read_obj::<u32>(0).unwrap(), 0x1234_5678);
+
+            slice
+                .store_atomic_u32(0xAABB_CCDD, 12, Ordering::Relaxed)
+                .unwrap();
+            assert_eq!(slice.read_obj::<u32>(12).unwrap(), 0xAABB_CCDD);
+
+            // Misaligned offset on an aligned slice.
+            assert_eq!(
+                slice.store_atomic_u32(0x5555_5555, 2, Ordering::Relaxed),
+                Err(Error::Misaligned {
+                    addr: base_addr + 2
+                })
+            );
+
+            // Out-of-bounds: partial overlap.
+            assert_eq!(
+                slice.store_atomic_u32(1, 13, Ordering::Relaxed),
+                Err(Error::OutOfBounds { addr: 17 })
+            );
+
+            // Overflow.
+            assert_eq!(
+                slice.store_atomic_u32(1, usize::MAX - 3, Ordering::Relaxed),
+                Err(Error::Overflow {
+                    base: usize::MAX - 3,
+                    offset: 4,
+                })
+            );
+        }
+
+        // Verify middle canary bytes were not disturbed.
+        assert_eq!(&buf.0[4..12], &[0xA5; 8]);
+
+        // Alignment is checked on the host address, not the offset.
+        let unaligned_slice = VolatileSlice::new(&mut buf.0[2..]);
+        let unaligned_addr = unaligned_slice.as_ptr() as usize;
+        assert_eq!(
+            unaligned_slice.store_atomic_u32(0x9999_9999, 0, Ordering::Relaxed),
+            Err(Error::Misaligned {
+                addr: unaligned_addr
+            })
+        );
+        unaligned_slice
+            .store_atomic_u32(0xDEAD_BEEF, 2, Ordering::Relaxed)
+            .unwrap();
+        assert_eq!(unaligned_slice.read_obj::<u32>(2).unwrap(), 0xDEAD_BEEF);
     }
 
     #[test]

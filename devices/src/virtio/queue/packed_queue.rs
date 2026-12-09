@@ -223,11 +223,17 @@ impl PackedQueue {
     /// This field is used to specify the timing of when the driver notifies the
     /// device that the descriptor table is ready to be processed.
     fn set_avail_event(&mut self, event: PackedDescEvent) {
-        fence(Ordering::SeqCst);
-        // This unwrap cannot fail since `new` checked this area is in `self.mem`.
+        let packed_event: u32 = zerocopy::transmute!(event);
+        // `new` validated `device_event_suppression` alignment (4) and size (4), so it is in
+        // bounds and 4-byte aligned. Store both fields together to avoid a torn update.
         self.mem
-            .write_obj_at_addr_volatile(event, self.device_event_suppression)
-            .unwrap();
+            .get_slice_at_addr(self.device_event_suppression, size_of::<PackedDescEvent>())
+            .unwrap()
+            .store_atomic_u32(packed_event, 0, Ordering::Relaxed)
+            .expect("device_event_suppression is in bounds and aligned");
+        // Order the event-suppression store before any subsequent `peek()` descriptor load
+        // (store-load Dekker pairing with the driver's kick-prepare barrier).
+        fence(Ordering::SeqCst);
     }
 
     // Get the driver event suppression.
@@ -246,6 +252,9 @@ impl PackedQueue {
 
     /// Get the first available descriptor chain without removing it from the queue.
     /// Call `pop_peeked` to remove the returned descriptor chain from the queue.
+    ///
+    /// Under `EVENT_IDX`, `set_avail_event` places a `SeqCst` fence after storing device event
+    /// suppression so that an empty `peek()` here is ordered after that suppression store.
     pub fn peek(&mut self) -> Option<DescriptorChain> {
         let desc_addr = self
             .desc_table
@@ -463,8 +472,8 @@ mod tests {
         }
     }
 
-    // Write descriptor `index` in the first lap of the ring, available or not.
-    fn write_desc(mem: &GuestMemory, index: u16, flags: u16, available: bool) {
+    // Write descriptor `index` at `desc_base` in the first lap of the ring, available or not.
+    fn write_desc_at(mem: &GuestMemory, desc_base: u64, index: u16, flags: u16, available: bool) {
         let avail_used = if available {
             VIRTQ_DESC_F_AVAIL
         } else {
@@ -476,9 +485,13 @@ mod tests {
             id: Le16::from(index),
             flags: Le16::from(flags | avail_used),
         };
-        let desc_addr =
-            GuestAddress(DESC_OFFSET + u64::from(index) * size_of::<PackedDesc>() as u64);
+        let desc_addr = GuestAddress(desc_base + u64::from(index) * size_of::<PackedDesc>() as u64);
         mem.write_obj_at_addr(desc, desc_addr).unwrap();
+    }
+
+    // Write descriptor `index` in the first lap of the ring, available or not.
+    fn write_desc(mem: &GuestMemory, index: u16, flags: u16, available: bool) {
+        write_desc_at(mem, DESC_OFFSET, index, flags, available);
     }
 
     #[test]
@@ -648,5 +661,80 @@ mod tests {
             desc.flags(),
             VIRTQ_DESC_F_USED | VIRTQ_DESC_F_AVAIL | VIRTQ_DESC_F_WRITE
         );
+    }
+
+    #[test]
+    fn pop_updates_device_event_suppression_under_event_idx() {
+        let mem = GuestMemory::new(&[(GuestAddress(0), GUEST_MEMORY_SIZE)]).unwrap();
+        let mut queue = setup_packed_queue(&mem);
+
+        write_desc(&mem, 0, 0, true);
+        let chain = queue.peek().unwrap();
+        queue.pop_peeked(&chain);
+
+        // The 32-bit store must place `desc` (next index 1, wrap counter set) at +0 and `flag`
+        // at +2.
+        let event: PackedDescEvent = mem
+            .read_obj_from_addr(GuestAddress(DEVICE_EVENT_OFFSET))
+            .unwrap();
+        assert_eq!(u16::from(event.desc), 1 | (1 << 15));
+        assert_eq!(u16::from(event.flag), RING_EVENT_FLAGS_DESC);
+    }
+
+    #[test]
+    fn rejects_host_unaligned_device_event_suppression() {
+        let mem = GuestMemory::new(&[
+            (GuestAddress(0), GUEST_MEMORY_SIZE),
+            (GuestAddress(GUEST_MEMORY_SIZE + 2), GUEST_MEMORY_SIZE),
+        ])
+        .unwrap();
+        let features = (1u64 << VIRTIO_RING_F_EVENT_IDX) | (1u64 << VIRTIO_F_RING_PACKED);
+        let mut config = QueueConfig::new(QUEUE_SIZE, features);
+        config.set_desc_table(GuestAddress(DESC_OFFSET));
+        config.set_avail_ring(GuestAddress(DRIVER_EVENT_OFFSET));
+        // Guest address is 4-byte aligned, but `guest_base` `GUEST_MEMORY_SIZE + 2` leaves the
+        // host pointer only 2-byte aligned.
+        config.set_used_ring(GuestAddress(GUEST_MEMORY_SIZE + 4));
+
+        let err = activate_packed(&mem, &mut config, features).unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(
+            msg.contains("device_event_suppression host address is not aligned to 4 bytes"),
+            "{msg}"
+        );
+    }
+
+    #[test]
+    fn accepts_four_byte_aligned_guest_base() {
+        let mem = GuestMemory::new(&[(GuestAddress(4), GUEST_MEMORY_SIZE)]).unwrap();
+        let desc_offset = 16;
+        let driver_event_offset = 0x200;
+        let device_event_offset = 0x400;
+        let features = (1u64 << VIRTIO_RING_F_EVENT_IDX) | (1u64 << VIRTIO_F_RING_PACKED);
+        let mut config = QueueConfig::new(QUEUE_SIZE, features);
+        config.set_desc_table(GuestAddress(desc_offset));
+        config.set_avail_ring(GuestAddress(driver_event_offset));
+        config.set_used_ring(GuestAddress(device_event_offset));
+
+        let Queue::PackedVirtQueue(mut queue) =
+            activate_packed(&mem, &mut config, features).unwrap()
+        else {
+            panic!("expected a packed queue");
+        };
+
+        write_desc_at(&mem, desc_offset, 0, 0, true);
+        let chain = queue.peek().unwrap();
+        queue.pop_peeked(&chain);
+        queue.add_used_with_bytes_written_batch([(chain, 64)]);
+
+        let event: PackedDescEvent = mem
+            .read_obj_from_addr(GuestAddress(device_event_offset))
+            .unwrap();
+        assert_eq!(u16::from(event.desc), 1 | (1 << 15));
+        assert_eq!(u16::from(event.flag), RING_EVENT_FLAGS_DESC);
+
+        let desc: PackedDesc = mem.read_obj_from_addr(GuestAddress(desc_offset)).unwrap();
+        assert_eq!(desc.len(), 64);
+        assert_eq!(desc.id(), 0);
     }
 }

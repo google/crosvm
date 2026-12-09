@@ -63,6 +63,17 @@ fn validate_queue_area(
             size,
         );
     }
+    let host_addr = mem.get_host_address(addr)? as usize;
+    let host_alignment = alignment.min(4) as usize;
+    if host_addr % host_alignment != 0 {
+        bail!(
+            "virtio queue {} host address is not aligned to {} bytes: start:0x{:08x} host:0x{:x}",
+            name,
+            host_alignment,
+            addr.offset(),
+            host_addr,
+        );
+    }
     Ok(())
 }
 

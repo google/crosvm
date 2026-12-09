@@ -250,12 +250,17 @@ impl SplitQueue {
     //
     // This value is only used if the `VIRTIO_F_EVENT_IDX` feature has been negotiated.
     fn set_avail_event(&mut self, avail_index: Wrapping<u16>) {
-        fence(Ordering::SeqCst);
-
         let avail_event_addr = self.used_ring.unchecked_add(4 + 8 * u64::from(self.size));
+        // `new` validated `used_ring` alignment (4) and size (`6 + 8 * size`), so `avail_event`
+        // is in bounds and 2-byte aligned.
         self.mem
-            .write_obj_at_addr_volatile(avail_index.0, avail_event_addr)
-            .unwrap();
+            .get_slice_at_addr(avail_event_addr, size_of::<u16>())
+            .unwrap()
+            .store_atomic_u16(u16::to_le(avail_index.0), 0, Ordering::Relaxed)
+            .expect("avail_event is in bounds and aligned");
+        // Order the event-suppression store before any subsequent `peek()` load of `avail.idx`
+        // (store-load Dekker pairing with the driver's kick-prepare barrier).
+        fence(Ordering::SeqCst);
     }
 
     // Query the value of a single-bit flag in the available ring.
@@ -302,10 +307,12 @@ impl SplitQueue {
             .get_slice_at_addr(self.avail_ring, avail_ring_size)
             .unwrap();
 
-        // Check if the driver has published any new descriptors beyond `self.next_avail`. This uses
-        // a `Relaxed` load because we do not need a memory barrier if there are no new descriptors.
-        // If the ring is not empty, the `fence()` below will provide the necessary ordering,
-        // pairing with the write memory barrier in the driver.
+        // Check if the driver has published any new descriptors beyond `self.next_avail`.
+        // On the `pop_peeked` path (and when `try_pop_length` returns `Some`) under `EVENT_IDX`,
+        // `set_avail_event` already emitted a `SeqCst` fence after storing `avail_event` before
+        // this `avail.idx` load; `try_pop_length`'s `None` path does not re-poll `peek()` and is
+        // tracked separately in b/597067199. If new descriptors exist, the `Acquire` fence below
+        // orders descriptor reads after reading `avail.idx`.
         // `new` validated `avail_ring` alignment (2) and size, so `idx` at offset 2 is in bounds
         // and aligned.
         let avail_index: u16 = avail_ring_vslice
