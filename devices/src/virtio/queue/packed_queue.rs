@@ -242,12 +242,10 @@ impl PackedQueue {
     fn get_driver_event(&self) -> PackedDescEvent {
         fence(Ordering::SeqCst);
 
-        // This unwrap cannot fail since `new` checked this area is in `self.mem`.
-        let desc: PackedDescEvent = self
-            .mem
-            .read_obj_from_addr_volatile(self.driver_event_suppression)
-            .unwrap();
-        desc
+        // `new` validated `driver_event_suppression` alignment (4) and size (4), so both 16-bit
+        // halves are in bounds and 2-byte aligned.
+        PackedDescEvent::read_from(&self.mem, self.driver_event_suppression)
+            .expect("driver_event_suppression is in bounds and aligned")
     }
 
     /// Get the first available descriptor chain without removing it from the queue.
@@ -261,15 +259,13 @@ impl PackedQueue {
             .checked_add((self.avail_index.index.0 as u64) * 16)
             .expect("peeked address will not overflow");
 
-        let desc = self
-            .mem
-            .read_obj_from_addr::<PackedDesc>(desc_addr)
+        let flags = PackedDesc::read_flags(&self.mem, desc_addr)
             .inspect_err(|_e| {
-                error!("failed to read desc {:#x}", desc_addr.offset());
+                error!("failed to read desc flags {:#x}", desc_addr.offset());
             })
             .ok()?;
 
-        if !desc.is_available(self.avail_index.wrap_counter as u16) {
+        if !PackedDesc::flags_is_available(flags, self.avail_index.wrap_counter as u16) {
             return None;
         }
 
@@ -736,5 +732,34 @@ mod tests {
         let desc: PackedDesc = mem.read_obj_from_addr(GuestAddress(desc_offset)).unwrap();
         assert_eq!(desc.len(), 64);
         assert_eq!(desc.id(), 0);
+    }
+
+    #[test]
+    fn peek_and_driver_event_use_16bit_loads() {
+        assert_eq!(std::mem::offset_of!(PackedDesc, flags), 14);
+        assert_eq!(std::mem::offset_of!(PackedDescEvent, desc), 0);
+        assert_eq!(std::mem::offset_of!(PackedDescEvent, flag), 2);
+
+        let mem = GuestMemory::new(&[(GuestAddress(0), GUEST_MEMORY_SIZE)]).unwrap();
+        let mut queue = setup_packed_queue(&mem);
+
+        // An unavailable head is rejected based on its `flags` alone.
+        write_desc(&mem, 0, VIRTQ_DESC_F_WRITE, false);
+        assert!(queue.peek().is_none());
+
+        write_desc(&mem, 0, VIRTQ_DESC_F_WRITE, true);
+        let chain = queue.peek().unwrap();
+        assert_eq!(chain.count, 1);
+        assert_eq!(chain.id, Some(0));
+
+        // The driver event suppression is assembled from its two 16-bit halves.
+        mem.write_obj_at_addr(
+            PackedDescEvent::new(3 | (1 << 15), RING_EVENT_FLAGS_DESC),
+            GuestAddress(DRIVER_EVENT_OFFSET),
+        )
+        .unwrap();
+        let event = queue.get_driver_event();
+        assert_eq!(u16::from(event.desc), 3 | (1 << 15));
+        assert_eq!(u16::from(event.flag), RING_EVENT_FLAGS_DESC);
     }
 }

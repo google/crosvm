@@ -269,10 +269,16 @@ impl SplitQueue {
     fn get_avail_flag(&self, flag: u16) -> bool {
         fence(Ordering::SeqCst);
 
-        let avail_flags: u16 = self
-            .mem
-            .read_obj_from_addr_volatile(self.avail_ring)
-            .unwrap();
+        // `new` validated `avail_ring` alignment (2) and size (`6 + 2 * size`), so `avail.flags`
+        // at offset 0 is in bounds and 2-byte aligned. Load atomically to match concurrent driver
+        // atomic stores.
+        let avail_flags = u16::from_le(
+            self.mem
+                .get_slice_at_addr(self.avail_ring, size_of::<u16>())
+                .unwrap()
+                .load_atomic_u16(0, Ordering::Relaxed)
+                .expect("avail_ring.flags is in bounds and aligned"),
+        );
 
         avail_flags & flag == flag
     }
@@ -288,10 +294,16 @@ impl SplitQueue {
         fence(Ordering::SeqCst);
 
         let used_event_addr = self.avail_ring.unchecked_add(4 + 2 * u64::from(self.size));
-        let used_event: u16 = self
-            .mem
-            .read_obj_from_addr_volatile(used_event_addr)
-            .unwrap();
+        // `new` validated `avail_ring` alignment (2) and size (`6 + 2 * size`), so `used_event`
+        // at `avail_ring + 4 + 2 * size` is in bounds and 2-byte aligned. Load atomically to
+        // match concurrent driver atomic stores.
+        let used_event = u16::from_le(
+            self.mem
+                .get_slice_at_addr(used_event_addr, size_of::<u16>())
+                .unwrap()
+                .load_atomic_u16(0, Ordering::Relaxed)
+                .expect("used_event is in bounds and aligned"),
+        );
 
         Wrapping(used_event)
     }
