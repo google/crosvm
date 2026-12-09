@@ -135,6 +135,7 @@ impl VirtioGpuResource {
         height: u32,
         size: u64,
         guest_cpu_mappable: bool,
+        backing_iovecs: Option<Vec<(GuestAddress, usize)>>,
     ) -> VirtioGpuResource {
         VirtioGpuResource {
             resource_id,
@@ -146,7 +147,7 @@ impl VirtioGpuResource {
             display_import: Map::new(),
             rutabaga_external_mapping: false,
             guest_cpu_mappable,
-            backing_iovecs: None,
+            backing_iovecs,
         }
     }
 
@@ -173,8 +174,8 @@ impl VirtioGpuResource {
             s.height,
             s.size,
             s.guest_cpu_mappable,
+            s.backing_iovecs,
         );
-        resource.backing_iovecs = s.backing_iovecs;
         resource.scanout_data = s.scanout_data;
         resource
     }
@@ -1083,6 +1084,7 @@ impl VirtioGpu {
             resource_create_3d.height,
             0,
             false,
+            None,
         );
 
         // Rely on rutabaga to check for duplicate resource ids.
@@ -1196,6 +1198,7 @@ impl VirtioGpu {
     ) -> VirtioGpuResult {
         let mut descriptor = None;
         let mut rutabaga_iovecs = None;
+        let mut backing_iovecs = None;
 
         if resource_create_blob.blob_flags & VIRTIO_GPU_BLOB_FLAG_CREATE_GUEST_HANDLE != 0 {
             descriptor = match self.udmabuf_driver {
@@ -1205,6 +1208,7 @@ impl VirtioGpu {
         } else if resource_create_blob.blob_mem != VIRTIO_GPU_BLOB_MEM_HOST3D {
             rutabaga_iovecs =
                 Some(sglist_to_rutabaga_iovecs(&vecs[..], mem).map_err(|_| ErrUnspec)?);
+            backing_iovecs = Some(vecs);
         }
 
         self.rutabaga.resource_create_blob(
@@ -1229,6 +1233,7 @@ impl VirtioGpu {
             0,
             resource_create_blob.size,
             guest_cpu_mappable,
+            backing_iovecs,
         );
 
         // Rely on rutabaga to check for duplicate resource ids.
@@ -1836,7 +1841,7 @@ mod tests {
                 Some(handle),
             )
             .unwrap();
-        let resource = VirtioGpuResource::new(resource_id, 800, 600, req_size, false);
+        let resource = VirtioGpuResource::new(resource_id, 800, 600, req_size, false, None);
         virtio_gpu.resources.insert(resource_id, resource);
     }
 
@@ -2400,5 +2405,70 @@ mod tests {
             .borrow_mut()
             .flip_to(cursor_surface_3, cursor_import_3, None, None, None)
             .is_ok());
+    }
+
+    fn new_test_virtio_gpu_2d() -> VirtioGpu {
+        let display = GpuDisplay::open_stub().unwrap();
+        let display_params = vec![GpuDisplayParameters::default_with_mode(
+            DisplayMode::Windowed(800, 600),
+        )];
+        let rutabaga = RutabagaBuilder::new(0, RutabagaFenceHandler::new(|_| {}))
+            .set_default_component(RutabagaComponentType::Rutabaga2D)
+            .build()
+            .unwrap();
+        VirtioGpu::new(
+            display,
+            display_params,
+            Arc::new(DisplayEvent::default()),
+            rutabaga,
+            Arc::new(Mutex::new(None)),
+            /* external_blob= */ false,
+            /* fixed_blob_mapping= */ false,
+            /* udmabuf= */ false,
+            /* snapshot_scratch_directory= */ None,
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn resource_create_blob_preserves_backing_iovecs_across_snapshot_restore() {
+        let mem = GuestMemory::new(&[(GuestAddress(0), 0x10000)]).unwrap();
+        let resource_id = 7;
+        let vecs = vec![(GuestAddress(0x1000), 4096)];
+
+        let mut gpu1 = new_test_virtio_gpu_2d();
+        gpu1.resource_create_blob(
+            0,
+            resource_id,
+            ResourceCreateBlob {
+                blob_mem: VIRTIO_GPU_BLOB_MEM_GUEST,
+                blob_flags: 0,
+                blob_id: 0,
+                size: 4096,
+            },
+            vecs.clone(),
+            &mem,
+        )
+        .unwrap();
+        assert_eq!(
+            gpu1.resources[&resource_id].backing_iovecs,
+            Some(vecs.clone())
+        );
+
+        let snapshot = gpu1.snapshot().unwrap();
+
+        let mut gpu2 = new_test_virtio_gpu_2d();
+        gpu2.restore(snapshot).unwrap();
+        gpu2.resume(&mem).unwrap();
+        assert_eq!(gpu2.resources[&resource_id].backing_iovecs, Some(vecs));
+
+        gpu2.detach_backing(resource_id).unwrap();
+        assert_eq!(gpu2.resources[&resource_id].backing_iovecs, None);
+
+        let snapshot2 = gpu2.snapshot().unwrap();
+        let mut gpu3 = new_test_virtio_gpu_2d();
+        gpu3.restore(snapshot2).unwrap();
+        gpu3.resume(&mem).unwrap();
+        assert_eq!(gpu3.resources[&resource_id].backing_iovecs, None);
     }
 }
