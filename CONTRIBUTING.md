@@ -7,6 +7,9 @@ We use Google issue tracker. Please use
 
 **For Googlers**: See [go/crosvm#filing-bugs](https://goto.google.com/crosvm#filing-bugs).
 
+To report a security vulnerability, please do **not** file a public bug; see the [Security Policy]
+instead.
+
 ## Contributing code
 
 ### Gerrit Account
@@ -197,4 +200,5 @@ To format markdown files, run `./tools/fmt` in the `dev_container`.
 [google markdown style guide]: https://github.com/google/styleguide/blob/gh-pages/docguide/style.md
 [mdbook]: https://rust-lang.github.io/mdBook/
 [related changes]: https://gerrit-review.googlesource.com/Documentation/user-review-ui.html#related-changes
+[security policy]: https://chromium.googlesource.com/crosvm/crosvm/+/HEAD/SECURITY.md
 [the book of crosvm]: https://crosvm.dev/book/

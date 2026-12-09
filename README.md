@@ -113,6 +113,8 @@ simple Linux guest.
 - **[Issue Tracker](https://issuetracker.google.com/issues?q=status:open%20componentid:1161302)**:
   Report bugs or request features.
   - For Googlers: See [go/crosvm#filing-bugs](https://goto.google.com/crosvm#filing-bugs).
+- **[Security Policy](./SECURITY.md)**: Report security vulnerabilities via the ChromeOS or Android
+  VRP.
 - **[Mailing List](https://groups.google.com/a/chromium.org/g/crosvm-dev)**: Developer discussions.
 
 ______________________________________________________________________
