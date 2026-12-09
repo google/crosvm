@@ -513,6 +513,25 @@ fn set_creds(
     ScopedGid::new(gid, oldgid).and_then(|gid| Ok((ScopedUid::new(uid, olduid)?, gid)))
 }
 
+// Temporarily restores the thread's default effective uid/gid when a caller (such as
+// `atomic_open()`) has already switched credentials via `set_creds()`.
+fn restore_default_creds() -> io::Result<(Option<ScopedGid>, Option<ScopedUid>)> {
+    let default_uid = THREAD_EUID.with(|uid| *uid);
+    let default_gid = THREAD_EGID.with(|gid| *gid);
+    // SAFETY: both calls take no parameters and only return an integer value. The kernel also
+    // guarantees that they can never fail.
+    let cur_uid = unsafe { libc::syscall(SYS_GETEUID) as libc::uid_t };
+    // SAFETY: both calls take no parameters and only return an integer value. The kernel also
+    // guarantees that they can never fail.
+    let cur_gid = unsafe { libc::syscall(SYS_GETEGID) as libc::gid_t };
+
+    // Restore uid before gid so we regain CAP_SETGID before changing gid. Return `(gid, uid)` so
+    // `Drop` switches the thread's gid back before dropping uid back to `cur_uid`.
+    let uid = ScopedUid::new(default_uid, cur_uid)?;
+    let gid = ScopedGid::new(default_gid, cur_gid)?;
+    Ok((gid, uid))
+}
+
 thread_local!(static THREAD_FSCREATE: RefCell<Option<File>> = const { RefCell::new(None) });
 
 // Opens and returns a write-only handle to /proc/thread-self/attr/fscreate. Panics if it fails to
@@ -710,7 +729,7 @@ fn create_or_open<T>(
 struct CasefoldCache(BTreeMap<Vec<u8>, CString>);
 
 impl CasefoldCache {
-    fn new(dir: &InodeData) -> io::Result<Self> {
+    fn new<D: AsRawDescriptor>(dir: &D) -> io::Result<Self> {
         let mut mp = BTreeMap::new();
 
         let mut buf = [0u8; 1024];
@@ -780,11 +799,12 @@ impl ExpiringCasefoldLookupCaches {
     }
 
     /// Get `CasefoldCache` for the given directory.
-    /// If the cache doesn't exist, generate it by fetching directory information with
-    /// `getdents64()`.
-    fn get(&mut self, parent: &InodeData) -> io::Result<&CasefoldCache> {
-        self.inner
-            .get_or_insert_with(&parent.inode, || CasefoldCache::new(parent))
+    /// If the cache doesn't exist, populate it using `create`.
+    fn get<F>(&mut self, parent: Inode, create: F) -> io::Result<&CasefoldCache>
+    where
+        F: FnOnce() -> io::Result<CasefoldCache>,
+    {
+        self.inner.get_or_insert_with(&parent, create)
     }
 
     #[cfg(test)]
@@ -901,6 +921,11 @@ impl std::fmt::Debug for PassthroughFs {
             .field("policy", &self.policy)
             .finish()
     }
+}
+
+enum XattrTarget<'a> {
+    Fd(RawDescriptor),
+    Path(&'a CStr),
 }
 
 impl PassthroughFs {
@@ -1239,7 +1264,19 @@ impl PassthroughFs {
         let mut caches = self
             .lock_casefold_lookup_caches()
             .expect("casefold must be enabled");
-        let dir_cache = caches.get(parent)?;
+        let dir_cache = caches.get(parent.inode, || {
+            let file = parent.file.lock();
+            if (file.open_flags & libc::O_PATH) != 0 {
+                let dir = {
+                    let _creds = restore_default_creds()?;
+                    self.open_fd(file.as_raw_descriptor(), libc::O_RDONLY | libc::O_DIRECTORY)?
+                };
+                drop(file);
+                CasefoldCache::new(&dir)
+            } else {
+                CasefoldCache::new(&*file)
+            }
+        })?;
         Ok(dir_cache.lookup(name))
     }
 
@@ -1365,10 +1402,11 @@ impl PassthroughFs {
     }
 
     fn do_lookup(&self, parent: &InodeData, name: &CStr) -> io::Result<Entry> {
+        let path_flags = libc::O_PATH | libc::O_CLOEXEC | libc::O_NOFOLLOW;
         let path_file = self.open_relative(
             parent,
             name,
-            libc::O_PATH | libc::O_CLOEXEC | libc::O_NOFOLLOW,
+            path_flags,
             None,
             RESOLVE_IN_ROOT | RESOLVE_NO_MAGICLINKS | RESOLVE_NO_SYMLINKS,
         )?;
@@ -1404,15 +1442,26 @@ impl PassthroughFs {
             });
         }
 
+        // Keep the O_PATH descriptor when zero-message open(dir) is disabled so cached inodes do
+        // not hold live open descriptors on the underlying filesystem (e.g. Android MediaProvider
+        // FUSE).
+        let filetype = FileType::from(st.st_mode);
+        let needs_open_fd = match filetype {
+            FileType::Regular => self.zero_message_open.load(Ordering::Relaxed),
+            FileType::Directory => self.zero_message_opendir.load(Ordering::Relaxed),
+            FileType::Other => false,
+        };
+        if !needs_open_fd {
+            return Ok(self.add_entry(path_file, st, path_flags, path));
+        }
+
         // Now we need to get a file descriptor that can be used for operations
         // that don't support O_PATH. We try to open it with O_RDONLY or O_DIRECTORY
         // first.
         let mut flags = libc::O_RDONLY | libc::O_CLOEXEC;
-        match FileType::from(st.st_mode) {
-            FileType::Regular => {}
-            FileType::Directory => flags |= libc::O_DIRECTORY,
-            FileType::Other => flags |= libc::O_PATH,
-        };
+        if matches!(filetype, FileType::Directory) {
+            flags |= libc::O_DIRECTORY;
+        }
 
         // We use /proc/self/fd/{path_fd} to open the file again with full permissions.
         // This is safe because we resolved the path securely above.
@@ -1426,11 +1475,7 @@ impl PassthroughFs {
             Ok(fd) => fd,
             Err(e) if e.errno() == libc::EACCES => {
                 // Fall back to O_PATH if we can't read it.
-                flags |= libc::O_PATH;
-                // SAFETY: this doesn't modify any memory and we check the return value.
-                syscall!(unsafe {
-                    libc::openat64(self.proc.as_raw_descriptor(), pathname.as_ptr(), flags)
-                })?
+                return Ok(self.add_entry(path_file, st, path_flags, path));
             }
             Err(e) => return Err(e.into()),
         };
@@ -1476,10 +1521,7 @@ impl PassthroughFs {
         res
     }
 
-    fn do_open(&self, inode: Inode, flags: u32) -> io::Result<(Option<Handle>, OpenOptions)> {
-        let inode_data = self.find_inode(inode)?;
-
-        let file = self.open_inode(&inode_data, flags as i32)?;
+    fn add_handle(&self, inode: Inode, file: OpenedFile) -> (Option<Handle>, OpenOptions) {
         let opts = self.get_cache_open_options(file.open_flags as u32);
 
         let handle = self.next_handle.fetch_add(1, Ordering::Relaxed);
@@ -1491,7 +1533,14 @@ impl PassthroughFs {
 
         self.handles.lock().insert(handle, Arc::new(data));
 
-        Ok((Some(handle), opts))
+        (Some(handle), opts)
+    }
+
+    fn do_open(&self, inode: Inode, flags: u32) -> io::Result<(Option<Handle>, OpenOptions)> {
+        let inode_data = self.find_inode(inode)?;
+
+        let file = self.open_inode(&inode_data, flags as i32)?;
+        Ok(self.add_handle(inode, file))
     }
 
     fn do_release(&self, inode: Inode, handle: Handle) -> io::Result<()> {
@@ -1544,80 +1593,163 @@ impl PassthroughFs {
 
     // Changes the CWD to `self.proc`, runs `f`, and then changes the CWD back to the root
     // directory. This effectively emulates an *at syscall starting at /proc, which is useful when
-    // there is no *at syscall available. Panics if any of the fchdir calls fail or if there is no
-    // root inode.
+    // there is no *at syscall available.
     //
-    // NOTE: this method acquires an `self`-wide lock. If any locks are acquired in `f`, care must
+    // Callers holding a non-root `InodeData::file` lock must resolve `root` via
+    // `find_inode(ROOT_ID)` before acquiring `inode.file` to preserve lock ordering
+    // (`inodes` -> `caches` -> `non_root.file` -> `process_lock` -> `root.file`). `ROOT_ID` is
+    // opened without `O_PATH`, so callers never invoke this while holding `root.file`.
+    //
+    // NOTE: this method acquires a `self`-wide lock. If any locks are acquired in `f`, care must
     // be taken to avoid the risk of deadlocks.
-    fn with_proc_chdir<F, T>(&self, f: F) -> T
+    fn with_proc_chdir<F, T>(&self, root: &InodeData, f: F) -> io::Result<T>
     where
-        F: FnOnce() -> T,
+        F: FnOnce() -> io::Result<T>,
     {
-        let root = self.find_inode(ROOT_ID).expect("failed to find root inode");
-
         // Acquire a lock for `fchdir`.
         let _proc_lock = self.process_lock.lock();
-        // SAFETY: this doesn't modify any memory and we check the return value. Since the
-        // fchdir should never fail we just use debug_asserts.
-        let proc_cwd = unsafe { libc::fchdir(self.proc.as_raw_descriptor()) };
-        debug_assert_eq!(
-            proc_cwd,
-            0,
-            "failed to fchdir to /proc: {}",
-            io::Error::last_os_error()
-        );
+        // SAFETY: this doesn't modify any memory and we check the return value.
+        syscall!(unsafe { libc::fchdir(self.proc.as_raw_descriptor()) })?;
 
         let res = f();
 
-        // SAFETY: this doesn't modify any memory and we check the return value. Since the
-        // fchdir should never fail we just use debug_asserts.
-        let root_cwd = unsafe { libc::fchdir(root.as_raw_descriptor()) };
-        debug_assert_eq!(
-            root_cwd,
-            0,
-            "failed to fchdir back to root directory: {}",
-            io::Error::last_os_error()
-        );
+        // SAFETY: this doesn't modify any memory and we check the return value.
+        if let Err(e) = syscall!(unsafe { libc::fchdir(root.as_raw_descriptor()) }) {
+            error!("failed to fchdir back to root directory: {e}");
+        }
 
         res
     }
 
-    fn do_getxattr(&self, inode: &InodeData, name: &CStr, value: &mut [u8]) -> io::Result<usize> {
+    /// Runs an xattr syscall against `inode`.
+    ///
+    /// For non-`O_PATH` inodes, calls `f` with `XattrTarget::Fd` directly under `inode.file`
+    /// without touching `self.inodes` or `process_lock`. For `O_PATH` inodes, where `f*xattr`
+    /// fails with `EBADF`, resolves `ROOT_ID` before re-locking `inode.file` to preserve lock
+    /// ordering (`inodes` -> `caches` -> `non_root.file` -> `process_lock` -> `root.file`) and
+    /// calls `f` with `XattrTarget::Path` inside `with_proc_chdir`.
+    fn with_xattr_target<T, F>(&self, inode: &InodeData, f: F) -> io::Result<T>
+    where
+        F: FnOnce(XattrTarget<'_>) -> io::Result<T>,
+    {
         let file = inode.file.lock();
-        let o_path_file = (file.open_flags & libc::O_PATH) != 0;
-        let res = if o_path_file {
-            // For FDs opened with `O_PATH`, we cannot call `fgetxattr` normally. Instead we
-            // emulate an _at syscall by changing the CWD to /proc, running the path based syscall,
-            //  and then setting the CWD back to the root directory.
-            let path = CString::new(format!("self/fd/{}", file.as_raw_descriptor()))
-                .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+        if (file.open_flags & libc::O_PATH) == 0 {
+            return f(XattrTarget::Fd(file.as_raw_descriptor()));
+        }
+        drop(file);
 
-            // SAFETY: this will only modify `value` and we check the return value.
-            self.with_proc_chdir(|| unsafe {
-                libc::getxattr(
-                    path.as_ptr(),
-                    name.as_ptr(),
-                    value.as_mut_ptr() as *mut libc::c_void,
-                    value.len() as libc::size_t,
-                )
-            })
-        } else {
-            // For regular files and directories, we can just use fgetxattr.
-            // SAFETY: this will only write to `value` and we check the return value.
-            unsafe {
-                libc::fgetxattr(
-                    file.as_raw_descriptor(),
-                    name.as_ptr(),
-                    value.as_mut_ptr() as *mut libc::c_void,
-                    value.len() as libc::size_t,
-                )
+        let root = self.find_inode(ROOT_ID)?;
+        if std::ptr::eq(inode, root.as_ref()) {
+            return Err(ebadf());
+        }
+
+        let file = inode.file.lock();
+        if (file.open_flags & libc::O_PATH) == 0 {
+            return f(XattrTarget::Fd(file.as_raw_descriptor()));
+        }
+
+        let path = CString::new(format!("self/fd/{}", file.as_raw_descriptor()))
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+        self.with_proc_chdir(&root, || f(XattrTarget::Path(&path)))
+    }
+
+    fn do_getxattr(&self, inode: &InodeData, name: &CStr, value: &mut [u8]) -> io::Result<usize> {
+        let res = self.with_xattr_target(inode, |target| {
+            let res = match target {
+                XattrTarget::Fd(fd) => {
+                    // SAFETY: this will only write to `value` and we check the return value.
+                    unsafe {
+                        libc::fgetxattr(
+                            fd,
+                            name.as_ptr(),
+                            value.as_mut_ptr() as *mut libc::c_void,
+                            value.len() as libc::size_t,
+                        )
+                    }
+                }
+                XattrTarget::Path(path) => {
+                    // SAFETY: this will only write to `value` and we check the return value.
+                    unsafe {
+                        libc::getxattr(
+                            path.as_ptr(),
+                            name.as_ptr(),
+                            value.as_mut_ptr() as *mut libc::c_void,
+                            value.len() as libc::size_t,
+                        )
+                    }
+                }
+            };
+            Ok(syscall!(res)?)
+        })?;
+        Ok(res as usize)
+    }
+
+    /// Ensures `file` (belonging to `inode`) has at least the access mode `required` (`O_RDONLY`,
+    /// `O_WRONLY`, or `O_RDWR`) for zero-message I/O operations.
+    ///
+    /// If `file` is an `O_PATH` descriptor (for example, from an `EACCES` fallback in `do_lookup`
+    /// before a subsequent `chmod`), reopens it only when `inode` is a regular file so a guest
+    /// cannot open a FIFO or other special file through zero-message I/O.
+    fn upgrade_inode_file(
+        &self,
+        inode: &InodeData,
+        file: &mut OpenedFile,
+        required: libc::c_int,
+    ) -> io::Result<()> {
+        let mut open_flags = file.open_flags;
+        if (open_flags & libc::O_PATH) != 0 {
+            if inode.filetype != FileType::Regular {
+                return Err(ebadf());
             }
-        };
+            if !matches!(required, libc::O_RDONLY | libc::O_WRONLY | libc::O_RDWR) {
+                return Err(io::Error::from_raw_os_error(libc::EINVAL));
+            }
+            open_flags &= !(libc::O_ACCMODE | libc::O_PATH);
+            open_flags |= required;
+            let newfile = self.open_fd(file.as_raw_descriptor(), required)?;
+            *file = OpenedFile::new(newfile, open_flags);
+            return Ok(());
+        }
 
-        if res < 0 {
-            Err(io::Error::last_os_error())
+        match (required, open_flags & libc::O_ACCMODE) {
+            (libc::O_RDONLY, libc::O_RDONLY | libc::O_RDWR)
+            | (libc::O_WRONLY, libc::O_WRONLY | libc::O_RDWR)
+            | (libc::O_RDWR, libc::O_RDWR) => Ok(()),
+            (libc::O_RDONLY, libc::O_WRONLY)
+            | (libc::O_WRONLY, libc::O_RDONLY)
+            | (libc::O_RDWR, libc::O_RDONLY | libc::O_WRONLY) => {
+                open_flags &= !libc::O_ACCMODE;
+                open_flags |= libc::O_RDWR;
+                let newfile = self.open_fd(file.as_raw_descriptor(), libc::O_RDWR)?;
+                *file = OpenedFile::new(newfile, open_flags);
+                Ok(())
+            }
+            _ => Err(io::Error::from_raw_os_error(libc::EINVAL)),
+        }
+    }
+
+    fn find_ioctl_descriptor(
+        &self,
+        inode: Inode,
+        handle: Handle,
+    ) -> io::Result<Arc<dyn AsRawDescriptor>> {
+        let zmo_file = self.zero_message_open.load(Ordering::Relaxed);
+        let zmo_dir = self.zero_message_opendir.load(Ordering::Relaxed);
+        if !zmo_file && !zmo_dir {
+            return Ok(self.find_handle(handle, inode)?);
+        }
+        if zmo_file && zmo_dir {
+            return Ok(self.find_inode(inode)?);
+        }
+        let inode_data = self.find_inode(inode)?;
+        let zero_message = match inode_data.filetype {
+            FileType::Directory => zmo_dir,
+            _ => zmo_file,
+        };
+        if zero_message {
+            Ok(inode_data)
         } else {
-            Ok(res as usize)
+            Ok(self.find_handle(handle, inode)?)
         }
     }
 
@@ -1627,11 +1759,7 @@ impl PassthroughFs {
         handle: Handle,
         mut r: R,
     ) -> io::Result<IoctlReply> {
-        let data: Arc<dyn AsRawDescriptor> = if self.zero_message_open.load(Ordering::Relaxed) {
-            self.find_inode(inode)?
-        } else {
-            self.find_handle(handle, inode)?
-        };
+        let data = self.find_ioctl_descriptor(inode, handle)?;
 
         // SAFETY: this struct only has integer fields and any value is valid.
         let mut arg = unsafe { MaybeUninit::<fscrypt_get_policy_ex_arg>::zeroed().assume_init() };
@@ -1652,11 +1780,7 @@ impl PassthroughFs {
     }
 
     fn get_fsxattr(&self, inode: Inode, handle: Handle) -> io::Result<IoctlReply> {
-        let data: Arc<dyn AsRawDescriptor> = if self.zero_message_open.load(Ordering::Relaxed) {
-            self.find_inode(inode)?
-        } else {
-            self.find_handle(handle, inode)?
-        };
+        let data = self.find_ioctl_descriptor(inode, handle)?;
 
         let mut buf = MaybeUninit::<fsxattr>::zeroed();
 
@@ -1723,11 +1847,7 @@ impl PassthroughFs {
         handle: Handle,
         mut r: R,
     ) -> io::Result<IoctlReply> {
-        let data: Arc<dyn AsRawDescriptor> = if self.zero_message_open.load(Ordering::Relaxed) {
-            self.find_inode(inode)?
-        } else {
-            self.find_handle(handle, inode)?
-        };
+        let data = self.find_ioctl_descriptor(inode, handle)?;
 
         let mut in_attr = fsxattr::new_zeroed();
         r.read_exact(in_attr.as_mut_bytes())?;
@@ -1771,11 +1891,7 @@ impl PassthroughFs {
     }
 
     fn get_flags(&self, inode: Inode, handle: Handle) -> io::Result<IoctlReply> {
-        let data: Arc<dyn AsRawDescriptor> = if self.zero_message_open.load(Ordering::Relaxed) {
-            self.find_inode(inode)?
-        } else {
-            self.find_handle(handle, inode)?
-        };
+        let data = self.find_ioctl_descriptor(inode, handle)?;
 
         // The ioctl encoding is a long but the parameter is actually an int.
         let mut flags: c_int = 0;
@@ -1796,11 +1912,7 @@ impl PassthroughFs {
         handle: Handle,
         mut r: R,
     ) -> io::Result<IoctlReply> {
-        let data: Arc<dyn AsRawDescriptor> = if self.zero_message_open.load(Ordering::Relaxed) {
-            self.find_inode(inode)?
-        } else {
-            self.find_handle(handle, inode)?
-        };
+        let data = self.find_ioctl_descriptor(inode, handle)?;
 
         // The ioctl encoding is a long but the parameter is actually an int.
         let mut in_flags: c_int = 0;
@@ -1861,25 +1973,38 @@ impl PassthroughFs {
             FileType::Other => return Err(io::Error::from_raw_os_error(libc::EINVAL)),
         }
 
+        let zero_message_open = self.zero_message_open.load(Ordering::Relaxed);
         {
             // We cannot enable verity while holding a writable fd so get a new one, if necessary.
+            // O_PATH descriptors are never writable; only reopen them as O_RDONLY when
+            // zero_message_open is enabled (since FS_IOC_ENABLE_VERITY will run on `inode_data`).
             let mut file = inode_data.file.lock();
             let mut flags = file.open_flags;
-            match flags & libc::O_ACCMODE {
-                libc::O_WRONLY | libc::O_RDWR => {
-                    flags &= !libc::O_ACCMODE;
+            if (flags & libc::O_PATH) != 0 {
+                if zero_message_open {
+                    flags &= !(libc::O_ACCMODE | libc::O_PATH);
                     flags |= libc::O_RDONLY;
 
-                    // We need to get a read-only handle for this file.
                     let newfile = self.open_fd(file.as_raw_descriptor(), libc::O_RDONLY)?;
                     *file = OpenedFile::new(newfile, flags);
                 }
-                libc::O_RDONLY => {}
-                _ => panic!("Unexpected flags: {flags:#x}"),
+            } else {
+                match flags & libc::O_ACCMODE {
+                    libc::O_WRONLY | libc::O_RDWR => {
+                        flags &= !libc::O_ACCMODE;
+                        flags |= libc::O_RDONLY;
+
+                        // We need to get a read-only handle for this file.
+                        let newfile = self.open_fd(file.as_raw_descriptor(), libc::O_RDONLY)?;
+                        *file = OpenedFile::new(newfile, flags);
+                    }
+                    libc::O_RDONLY => {}
+                    _ => return Err(io::Error::from_raw_os_error(libc::EINVAL)),
+                }
             }
         }
 
-        let data: Arc<dyn AsRawDescriptor> = if self.zero_message_open.load(Ordering::Relaxed) {
+        let data: Arc<dyn AsRawDescriptor> = if zero_message_open {
             inode_data
         } else {
             let data = self.find_handle(handle, inode)?;
@@ -1953,11 +2078,7 @@ impl PassthroughFs {
         mut r: R,
         out_size: u32,
     ) -> io::Result<IoctlReply> {
-        let data: Arc<dyn AsRawDescriptor> = if self.zero_message_open.load(Ordering::Relaxed) {
-            self.find_inode(inode)?
-        } else {
-            self.find_handle(handle, inode)?
-        };
+        let data = self.find_ioctl_descriptor(inode, handle)?;
 
         let mut digest = fsverity_digest::new_zeroed();
         r.read_exact(digest.as_mut_bytes())?;
@@ -2906,21 +3027,21 @@ impl FileSystem for PassthroughFs {
             (file, st)
         };
 
-        let entry = self.add_entry(file, st, create_flags, path);
-
-        let (handle, opts) = if self.zero_message_open.load(Ordering::Relaxed) {
-            (None, OpenOptions::KEEP_CACHE)
+        if self.zero_message_open.load(Ordering::Relaxed) {
+            let entry = self.add_entry(file, st, create_flags, path);
+            Ok((entry, None, OpenOptions::KEEP_CACHE))
         } else {
-            self.do_open(
-                entry.inode,
-                flags as u32 & !((libc::O_CREAT | libc::O_EXCL | libc::O_NOCTTY) as u32),
-            )
-            .inspect_err(|_e| {
-                // Don't leak the entry.
-                self.forget(ctx, entry.inode, 1);
-            })?
-        };
-        Ok((entry, handle, opts))
+            // Keep an O_PATH fd in InodeData and move the newly created fd directly into
+            // HandleData so closing the handle drops the live open descriptor on the host
+            // filesystem.
+            let path_flags = libc::O_PATH | libc::O_CLOEXEC;
+            let path_file = self.open_fd(file.as_raw_descriptor(), libc::O_PATH)?;
+            let entry = self.add_entry(path_file, st, path_flags, path);
+            let handle_flags = flags
+                & !(libc::O_CREAT | libc::O_EXCL | libc::O_NOCTTY | libc::O_DIRECT | libc::O_PATH);
+            let (handle, opts) = self.add_handle(entry.inode, OpenedFile::new(file, handle_flags));
+            Ok((entry, handle, opts))
+        }
     }
 
     fn unlink(&self, _ctx: Context, parent: Inode, name: &CStr) -> io::Result<()> {
@@ -2953,19 +3074,7 @@ impl FileSystem for PassthroughFs {
             let data = self.find_inode(inode)?;
 
             let mut file = data.file.lock();
-            let mut flags = file.open_flags;
-            match flags & libc::O_ACCMODE {
-                libc::O_WRONLY => {
-                    flags &= !libc::O_WRONLY;
-                    flags |= libc::O_RDWR;
-
-                    // We need to get a readable handle for this file.
-                    let newfile = self.open_fd(file.as_raw_descriptor(), libc::O_RDWR)?;
-                    *file = OpenedFile::new(newfile, flags);
-                }
-                libc::O_RDONLY | libc::O_RDWR => {}
-                _ => panic!("Unexpected flags: {flags:#x}"),
-            }
+            self.upgrade_inode_file(&data, &mut file, libc::O_RDONLY)?;
 
             w.write_from(file.file_mut(), size as usize, offset)
         } else {
@@ -3010,19 +3119,7 @@ impl FileSystem for PassthroughFs {
             let data = self.find_inode(inode)?;
 
             let mut file = data.file.lock();
-            let mut flags = file.open_flags;
-            match flags & libc::O_ACCMODE {
-                libc::O_RDONLY => {
-                    flags &= !libc::O_RDONLY;
-                    flags |= libc::O_RDWR;
-
-                    // We need to get a writable handle for this file.
-                    let newfile = self.open_fd(file.as_raw_descriptor(), libc::O_RDWR)?;
-                    *file = OpenedFile::new(newfile, flags);
-                }
-                libc::O_WRONLY | libc::O_RDWR => {}
-                _ => panic!("Unexpected flags: {flags:#x}"),
-            }
+            self.upgrade_inode_file(&data, &mut file, libc::O_WRONLY)?;
 
             r.read_to(file.file_mut(), size as usize, offset)
         } else {
@@ -3526,44 +3623,36 @@ impl FileSystem for PassthroughFs {
             return Ok(());
         }
 
-        let file = data.file.lock();
-        let o_path_file = (file.open_flags & libc::O_PATH) != 0;
-        if o_path_file {
-            // For FDs opened with `O_PATH`, we cannot call `fsetxattr` normally. Instead we emulate
-            // an _at syscall by changing the CWD to /proc, running the path based syscall, and then
-            // setting the CWD back to the root directory.
-            let path = CString::new(format!("self/fd/{}", file.as_raw_descriptor()))
-                .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-
-            syscall!(self.with_proc_chdir(|| {
-                // SAFETY: this doesn't modify any memory and we check the return value.
-                unsafe {
-                    libc::setxattr(
-                        path.as_ptr(),
-                        name.as_ptr(),
-                        value.as_ptr() as *const libc::c_void,
-                        value.len() as libc::size_t,
-                        flags as c_int,
-                    )
+        self.with_xattr_target(&data, |target| {
+            let res = match target {
+                XattrTarget::Fd(fd) => {
+                    // SAFETY: this doesn't modify any memory and we check the return value.
+                    unsafe {
+                        libc::fsetxattr(
+                            fd,
+                            name.as_ptr(),
+                            value.as_ptr() as *const libc::c_void,
+                            value.len() as libc::size_t,
+                            flags as c_int,
+                        )
+                    }
                 }
-            }))?;
-        } else {
-            syscall!(
-                // For regular files and directories, we can just use fsetxattr.
-                // SAFETY: this doesn't modify any memory and we check the return value.
-                unsafe {
-                    libc::fsetxattr(
-                        file.as_raw_descriptor(),
-                        name.as_ptr(),
-                        value.as_ptr() as *const libc::c_void,
-                        value.len() as libc::size_t,
-                        flags as c_int,
-                    )
+                XattrTarget::Path(path) => {
+                    // SAFETY: this doesn't modify any memory and we check the return value.
+                    unsafe {
+                        libc::setxattr(
+                            path.as_ptr(),
+                            name.as_ptr(),
+                            value.as_ptr() as *const libc::c_void,
+                            value.len() as libc::size_t,
+                            flags as c_int,
+                        )
+                    }
                 }
-            )?;
-        }
-
-        Ok(())
+            };
+            syscall!(res)?;
+            Ok(())
+        })
     }
 
     fn getxattr(
@@ -3606,34 +3695,31 @@ impl FileSystem for PassthroughFs {
 
         let mut buf = vec![0u8; size as usize];
 
-        let file = data.file.lock();
-        let o_path_file = (file.open_flags & libc::O_PATH) != 0;
-        let res = if o_path_file {
-            // For FDs opened with `O_PATH`, we cannot call `flistxattr` normally. Instead we
-            // emulate an _at syscall by changing the CWD to /proc, running the path based syscall,
-            // and then setting the CWD back to the root directory.
-            let path = CString::new(format!("self/fd/{}", file.as_raw_descriptor()))
-                .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-
-            // SAFETY: this will only modify `buf` and we check the return value.
-            syscall!(self.with_proc_chdir(|| unsafe {
-                libc::listxattr(
-                    path.as_ptr(),
-                    buf.as_mut_ptr() as *mut libc::c_char,
-                    buf.len() as libc::size_t,
-                )
-            }))?
-        } else {
-            // For regular files and directories, we can just flistxattr.
-            // SAFETY: this will only write to `buf` and we check the return value.
-            syscall!(unsafe {
-                libc::flistxattr(
-                    file.as_raw_descriptor(),
-                    buf.as_mut_ptr() as *mut libc::c_char,
-                    buf.len() as libc::size_t,
-                )
-            })?
-        };
+        let res = self.with_xattr_target(&data, |target| {
+            let res = match target {
+                XattrTarget::Fd(fd) => {
+                    // SAFETY: this will only write to `buf` and we check the return value.
+                    unsafe {
+                        libc::flistxattr(
+                            fd,
+                            buf.as_mut_ptr() as *mut libc::c_char,
+                            buf.len() as libc::size_t,
+                        )
+                    }
+                }
+                XattrTarget::Path(path) => {
+                    // SAFETY: this will only write to `buf` and we check the return value.
+                    unsafe {
+                        libc::listxattr(
+                            path.as_ptr(),
+                            buf.as_mut_ptr() as *mut libc::c_char,
+                            buf.len() as libc::size_t,
+                        )
+                    }
+                }
+            };
+            Ok(syscall!(res)?)
+        })?;
 
         if size == 0 {
             Ok(ListxattrReply::Count(res as u32))
@@ -3659,27 +3745,20 @@ impl FileSystem for PassthroughFs {
         self.policy.check_inode_usable(data.filetype)?;
         let name = self.rewrite_xattr_name(name);
 
-        let file = data.file.lock();
-        let o_path_file = (file.open_flags & libc::O_PATH) != 0;
-        if o_path_file {
-            // For files opened with `O_PATH`, we cannot call `fremovexattr` normally. Instead we
-            // emulate an _at syscall by changing the CWD to /proc, running the path based syscall,
-            // and then setting the CWD back to the root directory.
-            let path = CString::new(format!("self/fd/{}", file.as_raw_descriptor()))
-                .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-
-            syscall!(self.with_proc_chdir(||
+        self.with_xattr_target(&data, |target| {
+            let res = match target {
+                XattrTarget::Fd(fd) => {
                     // SAFETY: this doesn't modify any memory and we check the return value.
-                    unsafe { libc::removexattr(path.as_ptr(), name.as_ptr()) }))?;
-        } else {
-            // For regular files and directories, we can just use fremovexattr.
-            syscall!(
-                // SAFETY: this doesn't modify any memory and we check the return value.
-                unsafe { libc::fremovexattr(file.as_raw_descriptor(), name.as_ptr()) }
-            )?;
-        }
-
-        Ok(())
+                    unsafe { libc::fremovexattr(fd, name.as_ptr()) }
+                }
+                XattrTarget::Path(path) => {
+                    // SAFETY: this doesn't modify any memory and we check the return value.
+                    unsafe { libc::removexattr(path.as_ptr(), name.as_ptr()) }
+                }
+            };
+            syscall!(res)?;
+            Ok(())
+        })
     }
 
     fn fallocate(
@@ -3699,19 +3778,7 @@ impl FileSystem for PassthroughFs {
             {
                 // fallocate needs a writable fd
                 let mut file = data.file.lock();
-                let mut flags = file.open_flags;
-                match flags & libc::O_ACCMODE {
-                    libc::O_RDONLY => {
-                        flags &= !libc::O_RDONLY;
-                        flags |= libc::O_RDWR;
-
-                        // We need to get a writable handle for this file.
-                        let newfile = self.open_fd(file.as_raw_descriptor(), libc::O_RDWR)?;
-                        *file = OpenedFile::new(newfile, flags);
-                    }
-                    libc::O_WRONLY | libc::O_RDWR => {}
-                    _ => panic!("Unexpected flags: {flags:#x}"),
-                }
+                self.upgrade_inode_file(&data, &mut file, libc::O_WRONLY)?;
             }
 
             data
@@ -3926,23 +3993,7 @@ impl FileSystem for PassthroughFs {
 
         if self.zero_message_open.load(Ordering::Relaxed) {
             let mut file = data.file.lock();
-            let mut open_flags = file.open_flags;
-            match (mmap_flags, open_flags & libc::O_ACCMODE) {
-                (libc::O_RDONLY, libc::O_WRONLY)
-                | (libc::O_RDWR, libc::O_RDONLY)
-                | (libc::O_RDWR, libc::O_WRONLY) => {
-                    // We have a read-only or write-only fd and we need to upgrade it.
-                    open_flags &= !libc::O_ACCMODE;
-                    open_flags |= libc::O_RDWR;
-
-                    let newfile = self.open_fd(file.as_raw_descriptor(), libc::O_RDWR)?;
-                    *file = OpenedFile::new(newfile, open_flags);
-                }
-                (libc::O_RDONLY, libc::O_RDONLY)
-                | (libc::O_RDONLY, libc::O_RDWR)
-                | (libc::O_RDWR, libc::O_RDWR) => {}
-                (m, o) => panic!("Unexpected combination of access flags: ({m:#x}, {o:#x})"),
-            }
+            self.upgrade_inode_file(&data, &mut file, mmap_flags)?;
             mapper.map(mem_offset, size, file.file(), file_offset, prot)
         } else {
             let file = self.open_inode(&data, mmap_flags | libc::O_NONBLOCK)?;
@@ -4055,6 +4106,7 @@ mod policy_tests;
 
 #[cfg(test)]
 mod tests {
+    use std::io::Write;
     use std::path::Path;
 
     use named_lock::NamedLock;
@@ -5401,6 +5453,8 @@ mod tests {
     #[test]
     #[cfg(feature = "arc_quota")]
     fn xattr_data_path_matching() {
+        let lock = NamedLock::create(UNITTEST_LOCK_NAME).expect("create named lock");
+        let _guard = lock.lock().expect("acquire named lock");
         let ctx = get_context();
         let temp_dir = TempDir::new().unwrap();
         // Prepare `a.txt` before starting the test.
@@ -5947,6 +6001,1193 @@ mod tests {
         let entry = fs.lookup(ctx, ROOT_ID, c"sym").unwrap();
         let err = fs.readlink(ctx, entry.inode).unwrap_err();
         assert_eq!(err.raw_os_error(), Some(libc::EPERM));
+    }
+
+    fn fd_getfl(fd: RawDescriptor) -> libc::c_int {
+        // SAFETY: fcntl(F_GETFL) does not modify memory and we check the return value.
+        let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+        assert!(
+            flags >= 0,
+            "fcntl(F_GETFL) failed: {}",
+            io::Error::last_os_error()
+        );
+        flags
+    }
+
+    #[test]
+    fn lookup_uses_o_path_based_on_zero_message_options() {
+        let lock = NamedLock::create(UNITTEST_LOCK_NAME).expect("create named lock");
+        let _guard = lock.lock().expect("acquire named lock");
+
+        let temp_dir = TempDir::new().unwrap();
+        create_test_data(&temp_dir, &["subdir"], &["file.txt"]);
+        let symlink_path = temp_dir.path().join("link");
+        std::os::unix::fs::symlink("file.txt", &symlink_path).unwrap();
+
+        let cases = [
+            (
+                CachePolicy::Never,
+                crate::config::SharePolicy::Passthrough,
+                FsOptions::ZERO_MESSAGE_OPEN | FsOptions::ZERO_MESSAGE_OPENDIR,
+                true,
+                true,
+            ),
+            (
+                CachePolicy::Auto,
+                crate::config::SharePolicy::Passthrough,
+                FsOptions::empty(),
+                true,
+                true,
+            ),
+            (
+                CachePolicy::Auto,
+                crate::config::SharePolicy::Passthrough,
+                FsOptions::ZERO_MESSAGE_OPEN | FsOptions::ZERO_MESSAGE_OPENDIR,
+                true,
+                true,
+            ),
+            (
+                CachePolicy::Always,
+                crate::config::SharePolicy::Restricted,
+                FsOptions::ZERO_MESSAGE_OPEN | FsOptions::ZERO_MESSAGE_OPENDIR,
+                true,
+                true,
+            ),
+            (
+                CachePolicy::Always,
+                crate::config::SharePolicy::Passthrough,
+                FsOptions::ZERO_MESSAGE_OPEN,
+                false,
+                true,
+            ),
+            (
+                CachePolicy::Always,
+                crate::config::SharePolicy::Passthrough,
+                FsOptions::ZERO_MESSAGE_OPENDIR,
+                true,
+                false,
+            ),
+            (
+                CachePolicy::Always,
+                crate::config::SharePolicy::Passthrough,
+                FsOptions::ZERO_MESSAGE_OPEN | FsOptions::ZERO_MESSAGE_OPENDIR,
+                false,
+                false,
+            ),
+        ];
+
+        for (cache_policy, policy, capable, expect_file_o_path, expect_dir_o_path) in cases {
+            let cfg = Config {
+                cache_policy: cache_policy.clone(),
+                policy,
+                ..Default::default()
+            };
+            let fs = PassthroughFs::new("tag", cfg).unwrap();
+            fs.init(capable).unwrap();
+
+            // ROOT_ID must always remain non-O_PATH (used by with_proc_chdir).
+            assert_eq!(
+                fd_getfl(fs.find_inode(ROOT_ID).unwrap().as_raw_descriptor()) & libc::O_PATH,
+                0
+            );
+
+            let file_inode = lookup(&fs, &temp_dir.path().join("file.txt")).unwrap();
+            let dir_inode = lookup(&fs, &temp_dir.path().join("subdir")).unwrap();
+            let link_inode = lookup(&fs, &symlink_path).unwrap();
+
+            for (label, inode, expect_o_path) in [
+                ("file", file_inode, expect_file_o_path),
+                ("dir", dir_inode, expect_dir_o_path),
+                ("symlink", link_inode, true),
+            ] {
+                let data = fs.find_inode(inode).unwrap();
+                let guard = data.file.lock();
+                assert_eq!(
+                    (guard.open_flags & libc::O_PATH) != 0,
+                    expect_o_path,
+                    "open_flags mismatch for {label} ({cache_policy:?}, {policy:?}, {capable:?})"
+                );
+                assert_eq!(
+                    (fd_getfl(guard.as_raw_descriptor()) & libc::O_PATH) != 0,
+                    expect_o_path,
+                    "F_GETFL mismatch for {label} ({cache_policy:?}, {policy:?}, {capable:?})"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn create_keeps_o_path_inode_and_moves_fd_to_handle() {
+        let lock = NamedLock::create(UNITTEST_LOCK_NAME).expect("create named lock");
+        let _guard = lock.lock().expect("acquire named lock");
+
+        let temp_dir = TempDir::new().unwrap();
+        let cfg = Config {
+            cache_policy: CachePolicy::Auto,
+            ..Default::default()
+        };
+        let fs = PassthroughFs::new("tag", cfg).unwrap();
+        fs.init(FsOptions::ZERO_MESSAGE_OPEN | FsOptions::ZERO_MESSAGE_OPENDIR)
+            .unwrap();
+
+        let parent_inode = lookup(&fs, temp_dir.path()).unwrap();
+        let ctx = get_context();
+
+        // Standard mode file: InodeData gets O_PATH, HandleData gets the live writable fd.
+        let name = CString::new("created.txt").unwrap();
+        let (entry, handle, _) = fs
+            .create(
+                ctx,
+                parent_inode,
+                &name,
+                0o644,
+                (libc::O_RDWR | libc::O_CREAT | libc::O_EXCL | libc::O_DIRECT) as u32,
+                0,
+                None,
+            )
+            .unwrap();
+        let handle = handle.expect("expected handle when zero_message_open is disabled");
+
+        {
+            let inode_data = fs.find_inode(entry.inode).unwrap();
+            let guard = inode_data.file.lock();
+            assert_ne!(guard.open_flags & libc::O_PATH, 0);
+            assert_ne!(fd_getfl(guard.as_raw_descriptor()) & libc::O_PATH, 0);
+        }
+        {
+            let handle_data = fs.find_handle(handle, entry.inode).unwrap();
+            let mut guard = handle_data.file.lock();
+            assert_eq!(
+                guard.open_flags
+                    & (libc::O_CREAT
+                        | libc::O_EXCL
+                        | libc::O_NOCTTY
+                        | libc::O_DIRECT
+                        | libc::O_PATH),
+                0
+            );
+            let fl = fd_getfl(guard.as_raw_descriptor());
+            assert_eq!(fl & libc::O_PATH, 0);
+            assert_eq!(fl & libc::O_ACCMODE, libc::O_RDWR);
+            guard.file_mut().write_all(b"hello").unwrap();
+        }
+
+        fs.do_release(entry.inode, handle).unwrap();
+        assert!(fs.find_handle(handle, entry.inode).is_err());
+
+        // Cached inode remains usable for getattr and subsequent open.
+        let (st, _) = fs.getattr(ctx, entry.inode, None).unwrap();
+        assert_eq!(st.st_size, 5);
+        let (reopened, _) = fs.do_open(entry.inode, libc::O_RDONLY as u32).unwrap();
+        fs.do_release(entry.inode, reopened.unwrap()).unwrap();
+        assert_eq!(
+            std::fs::read(temp_dir.path().join("created.txt")).unwrap(),
+            b"hello"
+        );
+
+        // Creating without O_EXCL on an already-cached inode reuses the inode entry cleanly.
+        let (re_entry, re_handle, _) = fs
+            .create(
+                ctx,
+                parent_inode,
+                &name,
+                0o644,
+                libc::O_RDWR as u32,
+                0,
+                None,
+            )
+            .unwrap();
+        assert_eq!(re_entry.inode, entry.inode);
+        fs.do_release(re_entry.inode, re_handle.unwrap()).unwrap();
+
+        // Mode 0o000 file: succeeds without EACCES because the created fd is moved directly and
+        // stays writable through HandleData.
+        let name_zero = CString::new("mode000.txt").unwrap();
+        let (entry_zero, handle_zero, _) = fs
+            .create(
+                ctx,
+                parent_inode,
+                &name_zero,
+                0o000,
+                libc::O_RDWR as u32,
+                0,
+                None,
+            )
+            .unwrap();
+        let handle_zero = handle_zero.unwrap();
+        {
+            let inode_data = fs.find_inode(entry_zero.inode).unwrap();
+            assert_ne!(fd_getfl(inode_data.as_raw_descriptor()) & libc::O_PATH, 0);
+        }
+        {
+            let handle_data = fs.find_handle(handle_zero, entry_zero.inode).unwrap();
+            let mut guard = handle_data.file.lock();
+            assert_eq!(fd_getfl(guard.as_raw_descriptor()) & libc::O_PATH, 0);
+            guard.file_mut().write_all(b"mode0").unwrap();
+        }
+        fs.do_release(entry_zero.inode, handle_zero).unwrap();
+
+        // CachePolicy::Never returns OpenOptions::DIRECT_IO for newly created handles.
+        let never_cfg = Config {
+            cache_policy: CachePolicy::Never,
+            ..Default::default()
+        };
+        let never_fs = PassthroughFs::new("tag", never_cfg).unwrap();
+        never_fs.init(FsOptions::empty()).unwrap();
+        let never_parent = lookup(&never_fs, temp_dir.path()).unwrap();
+        let never_name = CString::new("never_cache.txt").unwrap();
+        let (never_entry, never_handle, never_opts) = never_fs
+            .create(
+                ctx,
+                never_parent,
+                &never_name,
+                0o644,
+                libc::O_RDWR as u32,
+                0,
+                None,
+            )
+            .unwrap();
+        assert!(never_opts.contains(OpenOptions::DIRECT_IO));
+        never_fs
+            .do_release(never_entry.inode, never_handle.unwrap())
+            .unwrap();
+    }
+
+    #[test]
+    fn xattr_on_o_path_regular_file_and_dir() {
+        let lock = NamedLock::create(UNITTEST_LOCK_NAME).expect("create named lock");
+        let _guard = lock.lock().expect("acquire named lock");
+
+        let temp_dir = TempDir::new().unwrap();
+        create_test_data(&temp_dir, &["subdir"], &["file.txt"]);
+
+        let cfg = Config {
+            cache_policy: CachePolicy::Auto,
+            ..Default::default()
+        };
+        let fs = PassthroughFs::new("tag", cfg).unwrap();
+        fs.init(FsOptions::empty()).unwrap();
+
+        let ctx = get_context();
+        let attr_name = CString::new("user.crosvm_test").unwrap();
+        let attr_val = b"o_path_value";
+
+        for path in [
+            temp_dir.path().join("file.txt"),
+            temp_dir.path().join("subdir"),
+        ] {
+            let inode = lookup(&fs, &path).unwrap();
+            assert_ne!(
+                fd_getfl(fs.find_inode(inode).unwrap().as_raw_descriptor()) & libc::O_PATH,
+                0
+            );
+
+            match fs.setxattr(ctx, inode, &attr_name, attr_val, 0) {
+                Ok(()) => {}
+                Err(e) if e.raw_os_error() == Some(libc::EOPNOTSUPP) => return,
+                Err(e) => panic!("setxattr failed on {path:?}: {e}"),
+            }
+
+            match fs.getxattr(ctx, inode, &attr_name, 0).unwrap() {
+                GetxattrReply::Count(n) => assert_eq!(n as usize, attr_val.len()),
+                GetxattrReply::Value(_) => panic!("expected getxattr count reply for size=0"),
+            }
+            match fs.getxattr(ctx, inode, &attr_name, 64).unwrap() {
+                GetxattrReply::Value(v) => assert_eq!(v, attr_val),
+                GetxattrReply::Count(n) => panic!("unexpected getxattr count reply: {n}"),
+            }
+            match fs.listxattr(ctx, inode, 0).unwrap() {
+                ListxattrReply::Count(n) => assert!(n as usize > attr_name.as_bytes().len()),
+                ListxattrReply::Names(_) => panic!("expected listxattr count reply for size=0"),
+            }
+            match fs.listxattr(ctx, inode, 256).unwrap() {
+                ListxattrReply::Names(names) => {
+                    assert!(names.split(|&b| b == 0).any(|n| n == attr_name.to_bytes()));
+                }
+                ListxattrReply::Count(n) => panic!("unexpected listxattr count reply: {n}"),
+            }
+            fs.removexattr(ctx, inode, &attr_name).unwrap();
+            assert_eq!(
+                fs.getxattr(ctx, inode, &attr_name, 64)
+                    .err()
+                    .and_then(|e| e.raw_os_error()),
+                Some(libc::ENODATA)
+            );
+        }
+    }
+
+    #[test]
+    fn enable_verity_preserves_o_path_inode() {
+        let lock = NamedLock::create(UNITTEST_LOCK_NAME).expect("create named lock");
+        let _guard = lock.lock().expect("acquire named lock");
+
+        let temp_dir = TempDir::new().unwrap();
+        let cfg = Config {
+            cache_policy: CachePolicy::Auto,
+            ..Default::default()
+        };
+        let fs = PassthroughFs::new("tag", cfg).unwrap();
+        fs.init(FsOptions::empty()).unwrap();
+
+        let parent_inode = lookup(&fs, temp_dir.path()).unwrap();
+        let ctx = get_context();
+        let name = CString::new("verity.txt").unwrap();
+        let (entry, handle, _) = fs
+            .create(
+                ctx,
+                parent_inode,
+                &name,
+                0o644,
+                libc::O_RDWR as u32,
+                0,
+                None,
+            )
+            .unwrap();
+        let handle = handle.unwrap();
+
+        let arg = vec![0u8; size_of::<fsverity_enable_arg>()];
+        // The underlying host FS may reject FS_IOC_ENABLE_VERITY inside IoctlReply::Done, but
+        // enable_verity itself must succeed in downgrading HandleData to O_RDONLY while keeping
+        // InodeData on O_PATH.
+        let reply = fs
+            .enable_verity(entry.inode, handle, io::Cursor::new(arg))
+            .expect("enable_verity should reach the ioctl without outer error");
+        assert!(matches!(reply, IoctlReply::Done(_)));
+
+        let inode_data = fs.find_inode(entry.inode).unwrap();
+        let guard = inode_data.file.lock();
+        assert_ne!(guard.open_flags & libc::O_PATH, 0);
+        assert_ne!(fd_getfl(guard.as_raw_descriptor()) & libc::O_PATH, 0);
+        drop(guard);
+
+        let handle_data = fs.find_handle(handle, entry.inode).unwrap();
+        assert_eq!(
+            fd_getfl(handle_data.as_raw_descriptor()) & libc::O_ACCMODE,
+            libc::O_RDONLY
+        );
+
+        fs.do_release(entry.inode, handle).unwrap();
+    }
+
+    #[test]
+    fn enable_verity_unexpected_access_mode_returns_einval() {
+        let lock = NamedLock::create(UNITTEST_LOCK_NAME).expect("create named lock");
+        let _guard = lock.lock().expect("acquire named lock");
+
+        let temp_dir = TempDir::new().unwrap();
+        let cfg = Config {
+            cache_policy: CachePolicy::Always,
+            ..Default::default()
+        };
+        let fs = PassthroughFs::new("tag", cfg).unwrap();
+        fs.init(FsOptions::ZERO_MESSAGE_OPEN).unwrap();
+
+        let parent = lookup(&fs, temp_dir.path()).unwrap();
+        let ctx = get_context();
+        let name = CString::new("verity_accmode3.txt").unwrap();
+        let (entry, handle, _) = fs
+            .create(ctx, parent, &name, 0o644, libc::O_ACCMODE as u32, 0, None)
+            .unwrap();
+        assert!(handle.is_none());
+
+        let arg = vec![0u8; size_of::<fsverity_enable_arg>()];
+        let err = fs
+            .enable_verity(entry.inode, 0, io::Cursor::new(arg))
+            .err()
+            .and_then(|e| e.raw_os_error());
+        assert_eq!(err, Some(libc::EINVAL));
+    }
+
+    #[test]
+    fn directory_ioctl_uses_handle_when_only_zero_message_open_enabled() {
+        let lock = NamedLock::create(UNITTEST_LOCK_NAME).expect("create named lock");
+        let _guard = lock.lock().expect("acquire named lock");
+
+        let temp_dir = TempDir::new().unwrap();
+        create_test_data(&temp_dir, &["subdir"], &[]);
+
+        let cfg = Config {
+            cache_policy: CachePolicy::Always,
+            ..Default::default()
+        };
+        let fs = PassthroughFs::new("tag", cfg).unwrap();
+        fs.init(FsOptions::ZERO_MESSAGE_OPEN | FsOptions::HAS_IOCTL_DIR)
+            .unwrap();
+
+        let dir_inode = lookup(&fs, &temp_dir.path().join("subdir")).unwrap();
+        assert_ne!(
+            fd_getfl(fs.find_inode(dir_inode).unwrap().as_raw_descriptor()) & libc::O_PATH,
+            0
+        );
+
+        let ctx = get_context();
+        // Passing handle=0 must fail with EBADF because directories require a handle.
+        assert_eq!(
+            fs.ioctl(
+                ctx,
+                dir_inode,
+                0,
+                IoctlFlags::DIR,
+                FS_IOC_FSGETXATTR as u32,
+                0,
+                0,
+                size_of::<fsxattr>() as u32,
+                io::empty(),
+            )
+            .err()
+            .and_then(|e| e.raw_os_error()),
+            Some(libc::EBADF)
+        );
+
+        let (dir_handle, _) = fs
+            .opendir(ctx, dir_inode, (libc::O_RDONLY | libc::O_DIRECTORY) as u32)
+            .unwrap();
+        let dir_handle = dir_handle.expect("expected dir handle when zero_message_opendir=false");
+
+        // FS_IOC_FSGETXATTR may return ENOTTY/EOPNOTSUPP on tmpfs, but it must use the open
+        // directory handle rather than the O_PATH inode (which would fail with EBADF).
+        let reply = fs
+            .ioctl(
+                ctx,
+                dir_inode,
+                dir_handle,
+                IoctlFlags::DIR,
+                FS_IOC_FSGETXATTR as u32,
+                0,
+                0,
+                size_of::<fsxattr>() as u32,
+                io::empty(),
+            )
+            .unwrap();
+        match reply {
+            IoctlReply::Done(Ok(_)) => {}
+            IoctlReply::Done(Err(e)) => assert_ne!(
+                e.raw_os_error(),
+                Some(libc::EBADF),
+                "directory ioctl unexpectedly fell back to O_PATH inode"
+            ),
+            IoctlReply::Retry { .. } => panic!("unexpected IoctlReply::Retry"),
+        }
+
+        fs.releasedir(ctx, dir_inode, 0, dir_handle).unwrap();
+    }
+
+    #[test]
+    fn directory_ioctl_uses_inode_when_only_zero_message_opendir_enabled() {
+        let lock = NamedLock::create(UNITTEST_LOCK_NAME).expect("create named lock");
+        let _guard = lock.lock().expect("acquire named lock");
+
+        let temp_dir = TempDir::new().unwrap();
+        create_test_data(&temp_dir, &["subdir"], &["file.txt"]);
+
+        let cfg = Config {
+            cache_policy: CachePolicy::Always,
+            ..Default::default()
+        };
+        let fs = PassthroughFs::new("tag", cfg).unwrap();
+        fs.init(FsOptions::ZERO_MESSAGE_OPENDIR | FsOptions::HAS_IOCTL_DIR)
+            .unwrap();
+
+        let dir_inode = lookup(&fs, &temp_dir.path().join("subdir")).unwrap();
+        let file_inode = lookup(&fs, &temp_dir.path().join("file.txt")).unwrap();
+        assert_eq!(
+            fd_getfl(fs.find_inode(dir_inode).unwrap().as_raw_descriptor()) & libc::O_PATH,
+            0
+        );
+        assert_ne!(
+            fd_getfl(fs.find_inode(file_inode).unwrap().as_raw_descriptor()) & libc::O_PATH,
+            0
+        );
+
+        let ctx = get_context();
+        // Directory ioctl with handle=0 must use the live directory inode, not EBADF.
+        let reply = fs
+            .ioctl(
+                ctx,
+                dir_inode,
+                0,
+                IoctlFlags::DIR,
+                FS_IOC_FSGETXATTR as u32,
+                0,
+                0,
+                size_of::<fsxattr>() as u32,
+                io::empty(),
+            )
+            .unwrap();
+        match reply {
+            IoctlReply::Done(Ok(_)) => {}
+            IoctlReply::Done(Err(e)) => assert_ne!(
+                e.raw_os_error(),
+                Some(libc::EBADF),
+                "directory ioctl should have used live directory inode"
+            ),
+            IoctlReply::Retry { .. } => panic!("unexpected IoctlReply::Retry"),
+        }
+
+        // Regular file ioctl with handle=0 must still require a handle.
+        assert_eq!(
+            fs.ioctl(
+                ctx,
+                file_inode,
+                0,
+                IoctlFlags::empty(),
+                FS_IOC_FSGETXATTR as u32,
+                0,
+                0,
+                size_of::<fsxattr>() as u32,
+                io::empty(),
+            )
+            .err()
+            .and_then(|e| e.raw_os_error()),
+            Some(libc::EBADF)
+        );
+    }
+
+    #[test]
+    fn casefold_preserves_o_path_and_handles_non_o_path_dir() {
+        let lock = NamedLock::create(UNITTEST_LOCK_NAME).expect("create named lock");
+        let _guard = lock.lock().expect("acquire named lock");
+
+        let temp_dir = TempDir::new().unwrap();
+        create_test_data(&temp_dir, &["SubDir"], &["SubDir/CamelFile.txt"]);
+
+        for (cache_policy, capable, expect_dir_o_path) in [
+            (CachePolicy::Auto, FsOptions::empty(), true),
+            (CachePolicy::Always, FsOptions::ZERO_MESSAGE_OPENDIR, false),
+        ] {
+            let cfg = Config {
+                cache_policy,
+                ascii_casefold: true,
+                ..Default::default()
+            };
+            let fs = PassthroughFs::new("tag", cfg).unwrap();
+            fs.init(capable).unwrap();
+
+            let dir_inode = lookup(&fs, &temp_dir.path().join("SubDir")).unwrap();
+            assert_eq!(
+                (fd_getfl(fs.find_inode(dir_inode).unwrap().as_raw_descriptor()) & libc::O_PATH)
+                    != 0,
+                expect_dir_o_path
+            );
+
+            let ctx = get_context();
+            let entry = fs.lookup(ctx, dir_inode, c"camelfile.txt").unwrap();
+            assert!(entry.inode > ROOT_ID);
+            // Directory inode's O_PATH status must remain unchanged after casefold cache miss.
+            assert_eq!(
+                (fd_getfl(fs.find_inode(dir_inode).unwrap().as_raw_descriptor()) & libc::O_PATH)
+                    != 0,
+                expect_dir_o_path
+            );
+        }
+    }
+
+    #[test]
+    fn xattr_returns_error_when_root_inode_forgotten() {
+        let lock = NamedLock::create(UNITTEST_LOCK_NAME).expect("create named lock");
+        let _guard = lock.lock().expect("acquire named lock");
+
+        let temp_dir = TempDir::new().unwrap();
+        create_test_data(&temp_dir, &[], &["file.txt"]);
+
+        let cfg = Config {
+            cache_policy: CachePolicy::Auto,
+            ..Default::default()
+        };
+        let fs = PassthroughFs::new("tag", cfg).unwrap();
+        fs.init(FsOptions::empty()).unwrap();
+
+        let inode = lookup(&fs, &temp_dir.path().join("file.txt")).unwrap();
+        let ctx = get_context();
+        let attr_name = CString::new("user.crosvm_test").unwrap();
+
+        // Evict ROOT_ID (initialized with refcount 2) and ensure O_PATH xattr handlers return an
+        // error instead of panicking.
+        fs.forget(ctx, ROOT_ID, 2);
+        assert_eq!(
+            fs.getxattr(ctx, inode, &attr_name, 64)
+                .err()
+                .and_then(|e| e.raw_os_error()),
+            Some(libc::EBADF)
+        );
+        assert_eq!(
+            fs.setxattr(ctx, inode, &attr_name, b"v", 0)
+                .err()
+                .and_then(|e| e.raw_os_error()),
+            Some(libc::EBADF)
+        );
+        assert_eq!(
+            fs.listxattr(ctx, inode, 64)
+                .err()
+                .and_then(|e| e.raw_os_error()),
+            Some(libc::EBADF)
+        );
+        assert_eq!(
+            fs.removexattr(ctx, inode, &attr_name)
+                .err()
+                .and_then(|e| e.raw_os_error()),
+            Some(libc::EBADF)
+        );
+    }
+
+    #[test]
+    fn xattr_non_o_path_succeeds_when_root_inode_forgotten() {
+        let lock = NamedLock::create(UNITTEST_LOCK_NAME).expect("create named lock");
+        let _guard = lock.lock().expect("acquire named lock");
+
+        let temp_dir = TempDir::new().unwrap();
+        create_test_data(&temp_dir, &[], &["file.txt"]);
+
+        let cfg = Config {
+            cache_policy: CachePolicy::Always,
+            ..Default::default()
+        };
+        let fs = PassthroughFs::new("tag", cfg).unwrap();
+        fs.init(FsOptions::ZERO_MESSAGE_OPEN).unwrap();
+
+        let inode = lookup(&fs, &temp_dir.path().join("file.txt")).unwrap();
+        assert_eq!(
+            fd_getfl(fs.find_inode(inode).unwrap().as_raw_descriptor()) & libc::O_PATH,
+            0
+        );
+
+        let ctx = get_context();
+        let attr_name = CString::new("user.crosvm_test").unwrap();
+        let attr_val = b"non_o_path_value";
+
+        // Even after ROOT_ID is forgotten, non-O_PATH inodes must continue using f*xattr directly
+        // without depending on ROOT_ID.
+        fs.forget(ctx, ROOT_ID, 2);
+
+        match fs.setxattr(ctx, inode, &attr_name, attr_val, 0) {
+            Ok(()) => {}
+            Err(e) if e.raw_os_error() == Some(libc::EOPNOTSUPP) => return,
+            Err(e) => panic!("setxattr failed unexpectedly after forgetting ROOT_ID: {e}"),
+        }
+        match fs.getxattr(ctx, inode, &attr_name, 64).unwrap() {
+            GetxattrReply::Value(v) => assert_eq!(v, attr_val),
+            GetxattrReply::Count(n) => panic!("unexpected getxattr count reply: {n}"),
+        }
+        match fs.listxattr(ctx, inode, 256).unwrap() {
+            ListxattrReply::Names(names) => {
+                assert!(names.split(|&b| b == 0).any(|n| n == attr_name.to_bytes()));
+            }
+            ListxattrReply::Count(n) => panic!("unexpected listxattr count reply: {n}"),
+        }
+        fs.removexattr(ctx, inode, &attr_name).unwrap();
+    }
+
+    #[test]
+    fn with_proc_chdir_fails_closed_and_handles_unsearchable_root() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let lock = NamedLock::create(UNITTEST_LOCK_NAME).expect("create named lock");
+        let _guard = lock.lock().expect("acquire named lock");
+
+        let temp_dir = TempDir::new().unwrap();
+        let root_dir = temp_dir.path().join("root");
+        std::fs::create_dir(&root_dir).unwrap();
+        std::fs::write(root_dir.join("file.txt"), b"hello").unwrap();
+
+        // 1. If `fchdir(self.proc)` fails, `with_proc_chdir` must fail closed without calling `f`.
+        let mut fs = PassthroughFs::new("tag", Config::default()).unwrap();
+        fs.set_root_dir(root_dir.to_str().unwrap().to_string())
+            .unwrap();
+        fs.init(FsOptions::empty()).unwrap();
+        fs.proc = File::open(root_dir.join("file.txt")).unwrap();
+        let root = fs.find_inode(ROOT_ID).unwrap();
+        let mut called = false;
+        let err = fs
+            .with_proc_chdir(&root, || {
+                called = true;
+                Ok(())
+            })
+            .unwrap_err();
+        assert_eq!(err.raw_os_error(), Some(libc::ENOTDIR));
+        assert!(!called, "closure must not run when fchdir(/proc) fails");
+
+        // 2. If `fchdir(root)` fails after running `f` (e.g. guest `chmod 0000 /`), do not panic.
+        let orig_cwd = std::env::current_dir().unwrap();
+        struct RestoreGuard {
+            root_dir: std::path::PathBuf,
+            orig_cwd: std::path::PathBuf,
+        }
+        impl Drop for RestoreGuard {
+            fn drop(&mut self) {
+                let _ = std::fs::set_permissions(
+                    &self.root_dir,
+                    std::fs::Permissions::from_mode(0o755),
+                );
+                let _ = std::env::set_current_dir(&self.orig_cwd);
+            }
+        }
+        let _restore = RestoreGuard {
+            root_dir: root_dir.clone(),
+            orig_cwd,
+        };
+
+        let mut fs2 = PassthroughFs::new("tag", Config::default()).unwrap();
+        fs2.set_root_dir(root_dir.to_str().unwrap().to_string())
+            .unwrap();
+        fs2.init(FsOptions::empty()).unwrap();
+        let ctx = get_context();
+        let entry = fs2.lookup(ctx, ROOT_ID, c"file.txt").unwrap();
+        assert_ne!(
+            fd_getfl(fs2.find_inode(entry.inode).unwrap().as_raw_descriptor()) & libc::O_PATH,
+            0
+        );
+
+        std::fs::set_permissions(&root_dir, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let res = fs2.getxattr(ctx, entry.inode, c"user.nonexistent", 64);
+        match res {
+            Ok(_) => {}
+            Err(e)
+                if matches!(
+                    e.raw_os_error(),
+                    Some(libc::ENODATA) | Some(libc::EOPNOTSUPP) | Some(libc::EACCES)
+                ) => {}
+            Err(e) => panic!("unexpected getxattr error: {e}"),
+        }
+    }
+
+    #[test]
+    fn zero_message_open_upgrades_o_path_regular_file() {
+        use std::cell::Cell;
+        use std::os::unix::fs::FileExt;
+        use std::os::unix::fs::PermissionsExt;
+        use std::os::unix::io::AsRawFd;
+        use std::rc::Rc;
+
+        struct TestWriter(Vec<u8>);
+        impl io::Write for TestWriter {
+            fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+                self.0.extend_from_slice(buf);
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+        impl ZeroCopyWriter for TestWriter {
+            fn write_from(&mut self, f: &mut File, count: usize, off: u64) -> io::Result<usize> {
+                let mut buf = vec![0; count];
+                let n = f.read_at(&mut buf, off)?;
+                self.0.extend_from_slice(&buf[..n]);
+                Ok(n)
+            }
+        }
+
+        struct TestReader<'a>(&'a [u8]);
+        impl io::Read for TestReader<'_> {
+            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                let n = buf.len().min(self.0.len());
+                buf[..n].copy_from_slice(&self.0[..n]);
+                self.0 = &self.0[n..];
+                Ok(n)
+            }
+        }
+        impl ZeroCopyReader for TestReader<'_> {
+            fn read_to(&mut self, f: &mut File, count: usize, off: u64) -> io::Result<usize> {
+                let n = count.min(self.0.len());
+                let written = f.write_at(&self.0[..n], off)?;
+                self.0 = &self.0[written..];
+                Ok(written)
+            }
+        }
+
+        struct TestMapper {
+            last_flags: Rc<Cell<Option<libc::c_int>>>,
+        }
+        impl Mapper for TestMapper {
+            fn map(
+                &self,
+                _mem_offset: u64,
+                _size: usize,
+                fd: &dyn AsRawFd,
+                _file_offset: u64,
+                _prot: Protection,
+            ) -> io::Result<()> {
+                self.last_flags.set(Some(fd_getfl(fd.as_raw_fd())));
+                Ok(())
+            }
+            fn unmap(&self, _offset: u64, _size: u64) -> io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let lock = NamedLock::create(UNITTEST_LOCK_NAME).expect("create named lock");
+        let _guard = lock.lock().expect("acquire named lock");
+
+        let temp_dir = TempDir::new().unwrap();
+        let file_path = temp_dir.path().join("file.txt");
+        std::fs::write(&file_path, b"hello world").unwrap();
+
+        let cfg = Config {
+            cache_policy: CachePolicy::Always,
+            use_dax: true,
+            ..Default::default()
+        };
+        let fs = PassthroughFs::new("tag", cfg).unwrap();
+        fs.init(FsOptions::ZERO_MESSAGE_OPEN).unwrap();
+        let ctx = get_context();
+
+        // Exercise the real EACCES lookup fallback when unprivileged, then make the file
+        // accessible again.
+        // SAFETY: geteuid takes no arguments and cannot fail.
+        if unsafe { libc::geteuid() } != 0 {
+            std::fs::set_permissions(&file_path, std::fs::Permissions::from_mode(0o000)).unwrap();
+        }
+        let inode = lookup(&fs, &file_path).unwrap();
+        std::fs::set_permissions(&file_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+
+        let reset_to_o_path = |inode: Inode| {
+            let data = fs.find_inode(inode).unwrap();
+            let mut file = data.file.lock();
+            let path_file = fs
+                .open_fd(file.as_raw_descriptor(), libc::O_PATH)
+                .expect("open O_PATH fd");
+            *file = OpenedFile::new(path_file, libc::O_PATH | libc::O_CLOEXEC | libc::O_NOFOLLOW);
+        };
+
+        // 1. read() upgrades an O_PATH regular file to O_RDONLY.
+        // SAFETY: geteuid takes no arguments and cannot fail.
+        if unsafe { libc::geteuid() } == 0 {
+            reset_to_o_path(inode);
+        } else {
+            assert_ne!(
+                fd_getfl(fs.find_inode(inode).unwrap().as_raw_descriptor()) & libc::O_PATH,
+                0
+            );
+        }
+        let mut writer = TestWriter(Vec::new());
+        let n = fs
+            .read(ctx, inode, 0, &mut writer, 11, 0, None, 0)
+            .expect("read on O_PATH regular file after chmod");
+        assert_eq!(n, 11);
+        assert_eq!(writer.0, b"hello world");
+        {
+            let data = fs.find_inode(inode).unwrap();
+            let file = data.file.lock();
+            assert_eq!(file.open_flags & libc::O_PATH, 0);
+            assert_eq!(file.open_flags & libc::O_ACCMODE, libc::O_RDONLY);
+            let kflags = fd_getfl(file.as_raw_descriptor());
+            assert_eq!(kflags & libc::O_PATH, 0);
+            assert_eq!(kflags & libc::O_ACCMODE, libc::O_RDONLY);
+        }
+
+        // 2. write() upgrades an O_PATH regular file to O_WRONLY (allowing mode 0200 files) and
+        // clears O_PATH; a subsequent read() upgrades O_WRONLY to O_RDWR.
+        reset_to_o_path(inode);
+        // SAFETY: geteuid takes no arguments and cannot fail.
+        if unsafe { libc::geteuid() } != 0 {
+            std::fs::set_permissions(&file_path, std::fs::Permissions::from_mode(0o200)).unwrap();
+        }
+        let mut reader = TestReader(b"HELLO");
+        let n = fs
+            .write(ctx, inode, 0, &mut reader, 5, 0, None, false, 0)
+            .expect("write on O_PATH regular file");
+        assert_eq!(n, 5);
+        std::fs::set_permissions(&file_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        assert_eq!(std::fs::read(&file_path).unwrap(), b"HELLO world");
+        {
+            let data = fs.find_inode(inode).unwrap();
+            let file = data.file.lock();
+            assert_eq!(file.open_flags & libc::O_PATH, 0);
+            assert_eq!(file.open_flags & libc::O_ACCMODE, libc::O_WRONLY);
+            let kflags = fd_getfl(file.as_raw_descriptor());
+            assert_eq!(kflags & libc::O_PATH, 0);
+            assert_eq!(kflags & libc::O_ACCMODE, libc::O_WRONLY);
+        }
+        let mut writer = TestWriter(Vec::new());
+        let n = fs
+            .read(ctx, inode, 0, &mut writer, 11, 0, None, 0)
+            .expect("read after O_WRONLY upgrade");
+        assert_eq!(n, 11);
+        assert_eq!(writer.0, b"HELLO world");
+        {
+            let data = fs.find_inode(inode).unwrap();
+            let file = data.file.lock();
+            assert_eq!(file.open_flags & libc::O_PATH, 0);
+            assert_eq!(file.open_flags & libc::O_ACCMODE, libc::O_RDWR);
+            let kflags = fd_getfl(file.as_raw_descriptor());
+            assert_eq!(kflags & libc::O_PATH, 0);
+            assert_eq!(kflags & libc::O_ACCMODE, libc::O_RDWR);
+        }
+
+        // 3. fallocate() upgrades an O_PATH regular file to O_WRONLY and clears O_PATH.
+        reset_to_o_path(inode);
+        match fs.fallocate(ctx, inode, 0, 0, 0, 32) {
+            Ok(()) => {}
+            Err(e) if e.raw_os_error() == Some(libc::EOPNOTSUPP) => {}
+            Err(e) => panic!("unexpected fallocate error: {e}"),
+        }
+        {
+            let data = fs.find_inode(inode).unwrap();
+            let file = data.file.lock();
+            assert_eq!(file.open_flags & libc::O_PATH, 0);
+            assert_eq!(file.open_flags & libc::O_ACCMODE, libc::O_WRONLY);
+        }
+
+        // 4. set_up_mapping(PROT_READ) upgrades an O_PATH regular file to O_RDONLY.
+        reset_to_o_path(inode);
+        let mapped_flags = Rc::new(Cell::new(None));
+        let mapper = TestMapper {
+            last_flags: Rc::clone(&mapped_flags),
+        };
+        fs.set_up_mapping(ctx, inode, 0, 0, 0, 4096, libc::PROT_READ as u32, mapper)
+            .expect("PROT_READ mapping on O_PATH regular file");
+        let kflags = mapped_flags.get().expect("mapper.map was not called");
+        assert_eq!(kflags & libc::O_PATH, 0);
+        assert_eq!(kflags & libc::O_ACCMODE, libc::O_RDONLY);
+        {
+            let data = fs.find_inode(inode).unwrap();
+            let file = data.file.lock();
+            assert_eq!(file.open_flags & libc::O_PATH, 0);
+            assert_eq!(file.open_flags & libc::O_ACCMODE, libc::O_RDONLY);
+        }
+
+        // 5. set_up_mapping(PROT_READ | PROT_WRITE) upgrades an O_PATH regular file to O_RDWR.
+        reset_to_o_path(inode);
+        let mapped_flags = Rc::new(Cell::new(None));
+        let mapper = TestMapper {
+            last_flags: Rc::clone(&mapped_flags),
+        };
+        fs.set_up_mapping(
+            ctx,
+            inode,
+            0,
+            0,
+            0,
+            4096,
+            (libc::PROT_READ | libc::PROT_WRITE) as u32,
+            mapper,
+        )
+        .expect("PROT_READ|PROT_WRITE mapping on O_PATH regular file");
+        let kflags = mapped_flags.get().expect("mapper.map was not called");
+        assert_eq!(kflags & libc::O_PATH, 0);
+        assert_eq!(kflags & libc::O_ACCMODE, libc::O_RDWR);
+        {
+            let data = fs.find_inode(inode).unwrap();
+            let file = data.file.lock();
+            assert_eq!(file.open_flags & libc::O_PATH, 0);
+            assert_eq!(file.open_flags & libc::O_ACCMODE, libc::O_RDWR);
+        }
+
+        // 6. enable_verity() with zero_message_open=true upgrades an O_PATH regular file to
+        // O_RDONLY so FS_IOC_ENABLE_VERITY does not fail with EBADF on the O_PATH fd.
+        reset_to_o_path(inode);
+        let arg = vec![0u8; size_of::<fsverity_enable_arg>()];
+        let reply = fs
+            .enable_verity(inode, 0, io::Cursor::new(arg))
+            .expect("enable_verity should return IoctlReply::Done");
+        match reply {
+            IoctlReply::Done(Ok(_)) => {}
+            IoctlReply::Done(Err(e)) => {
+                assert_ne!(e.raw_os_error(), Some(libc::EBADF));
+            }
+            IoctlReply::Retry { .. } => panic!("unexpected IoctlReply::Retry"),
+        }
+        {
+            let data = fs.find_inode(inode).unwrap();
+            let file = data.file.lock();
+            assert_eq!(file.open_flags & libc::O_PATH, 0);
+            assert_eq!(file.open_flags & libc::O_ACCMODE, libc::O_RDONLY);
+        }
+    }
+
+    #[test]
+    fn zero_message_open_rejects_o_path_upgrade_on_non_regular_inodes() {
+        use std::os::unix::ffi::OsStrExt;
+        use std::os::unix::io::AsRawFd;
+
+        struct PanicWriter;
+        impl io::Write for PanicWriter {
+            fn write(&mut self, _buf: &[u8]) -> io::Result<usize> {
+                unreachable!("must fail before write")
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+        impl ZeroCopyWriter for PanicWriter {
+            fn write_from(&mut self, _f: &mut File, _count: usize, _off: u64) -> io::Result<usize> {
+                unreachable!("must fail before write_from")
+            }
+        }
+
+        struct PanicReader;
+        impl io::Read for PanicReader {
+            fn read(&mut self, _buf: &mut [u8]) -> io::Result<usize> {
+                unreachable!("must fail before read")
+            }
+        }
+        impl ZeroCopyReader for PanicReader {
+            fn read_to(&mut self, _f: &mut File, _count: usize, _off: u64) -> io::Result<usize> {
+                unreachable!("must fail before read_to")
+            }
+        }
+
+        struct PanicMapper;
+        impl Mapper for PanicMapper {
+            fn map(
+                &self,
+                _mem_offset: u64,
+                _size: usize,
+                _fd: &dyn AsRawFd,
+                _file_offset: u64,
+                _prot: Protection,
+            ) -> io::Result<()> {
+                unreachable!("must fail before map")
+            }
+            fn unmap(&self, _offset: u64, _size: u64) -> io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let lock = NamedLock::create(UNITTEST_LOCK_NAME).expect("create named lock");
+        let _guard = lock.lock().expect("acquire named lock");
+
+        let temp_dir = TempDir::new().unwrap();
+        create_test_data(&temp_dir, &["subdir"], &[]);
+        let fifo_path = temp_dir.path().join("pipe");
+        let fifo_cstr = CString::new(fifo_path.as_os_str().as_bytes()).unwrap();
+        // SAFETY: `fifo_cstr` is a valid NUL-terminated path and we check the return value.
+        assert_eq!(unsafe { libc::mkfifo(fifo_cstr.as_ptr(), 0o600) }, 0);
+
+        let cfg = Config {
+            cache_policy: CachePolicy::Always,
+            use_dax: true,
+            ..Default::default()
+        };
+        let fs = PassthroughFs::new("tag", cfg).unwrap();
+        // Enable ZERO_MESSAGE_OPEN only so both the FIFO and the directory keep O_PATH inodes.
+        fs.init(FsOptions::ZERO_MESSAGE_OPEN).unwrap();
+        let ctx = get_context();
+
+        let fifo_inode = lookup(&fs, &fifo_path).unwrap();
+        let dir_inode = lookup(&fs, &temp_dir.path().join("subdir")).unwrap();
+
+        for inode in [fifo_inode, dir_inode] {
+            assert_eq!(
+                fs.read(ctx, inode, 0, PanicWriter, 16, 0, None, 0)
+                    .unwrap_err()
+                    .raw_os_error(),
+                Some(libc::EBADF)
+            );
+            assert_eq!(
+                fs.write(ctx, inode, 0, PanicReader, 16, 0, None, false, 0)
+                    .unwrap_err()
+                    .raw_os_error(),
+                Some(libc::EBADF)
+            );
+            assert_eq!(
+                fs.fallocate(ctx, inode, 0, 0, 0, 16)
+                    .unwrap_err()
+                    .raw_os_error(),
+                Some(libc::EBADF)
+            );
+            assert_eq!(
+                fs.set_up_mapping(
+                    ctx,
+                    inode,
+                    0,
+                    0,
+                    0,
+                    4096,
+                    libc::PROT_READ as u32,
+                    PanicMapper
+                )
+                .unwrap_err()
+                .raw_os_error(),
+                Some(libc::EBADF)
+            );
+            assert_eq!(
+                fs.set_up_mapping(
+                    ctx,
+                    inode,
+                    0,
+                    0,
+                    0,
+                    4096,
+                    (libc::PROT_READ | libc::PROT_WRITE) as u32,
+                    PanicMapper,
+                )
+                .unwrap_err()
+                .raw_os_error(),
+                Some(libc::EBADF)
+            );
+
+            // InodeData must remain O_PATH.
+            let data = fs.find_inode(inode).unwrap();
+            let file = data.file.lock();
+            assert_ne!(file.open_flags & libc::O_PATH, 0);
+            assert_ne!(fd_getfl(file.as_raw_descriptor()) & libc::O_PATH, 0);
+        }
+    }
+
+    #[test]
+    fn casefold_atomic_open_on_o_path_dir() {
+        let lock = NamedLock::create(UNITTEST_LOCK_NAME).expect("create named lock");
+        let _guard = lock.lock().expect("acquire named lock");
+
+        // At default credentials, restore_default_creds() should be a no-op.
+        let (gid, uid) = restore_default_creds().unwrap();
+        assert!(gid.is_none());
+        assert!(uid.is_none());
+
+        let temp_dir = TempDir::new().unwrap();
+        create_test_data(&temp_dir, &["SubDir"], &["SubDir/ExistingFile.txt"]);
+
+        let cfg = Config {
+            ascii_casefold: true,
+            cache_policy: CachePolicy::Auto,
+            ..Default::default()
+        };
+        let fs = PassthroughFs::new("tag", cfg).unwrap();
+        fs.init(FsOptions::empty()).unwrap();
+        let ctx = get_context();
+
+        let dir_inode = lookup(&fs, &temp_dir.path().join("SubDir")).unwrap();
+        assert_ne!(
+            fd_getfl(fs.find_inode(dir_inode).unwrap().as_raw_descriptor()) & libc::O_PATH,
+            0
+        );
+
+        // Creating a missing file via atomic_open triggers a casefold cache miss on the O_PATH
+        // parent directory and must fall through to O_CREAT cleanly.
+        let (created, handle, opts) = fs
+            .atomic_open(
+                ctx,
+                dir_inode,
+                c"newfile.txt",
+                0o644,
+                (libc::O_CREAT | libc::O_RDWR) as u32,
+                0,
+                None,
+            )
+            .unwrap();
+        assert!(opts.contains(OpenOptions::FILE_CREATED));
+        fs.do_release(created.inode, handle.unwrap()).unwrap();
+        assert!(temp_dir.path().join("SubDir/newfile.txt").exists());
+
+        // Case-insensitive atomic_open of an existing file also succeeds while preserving O_PATH.
+        let (existing, handle, opts) = fs
+            .atomic_open(
+                ctx,
+                dir_inode,
+                c"existingfile.txt",
+                0o644,
+                libc::O_RDONLY as u32,
+                0,
+                None,
+            )
+            .unwrap();
+        assert!(!opts.contains(OpenOptions::FILE_CREATED));
+        fs.do_release(existing.inode, handle.unwrap()).unwrap();
+        assert_ne!(
+            fd_getfl(fs.find_inode(dir_inode).unwrap().as_raw_descriptor()) & libc::O_PATH,
+            0
+        );
     }
 }
 

@@ -274,9 +274,8 @@ fn server_rejects_writes_to_read_only_share() {
 /// Checks that a `cache=always` share with `cfg` does not use `ZERO_MESSAGE_OPEN` and
 /// `ZERO_MESSAGE_OPENDIR`, and that a directory ioctl works on it.
 ///
-/// Without `ZERO_MESSAGE_OPENDIR` every directory gets a handle. With it, the guest sends
-/// directory ioctls with handle 0, and the ioctl helpers only fall back to the inode when
-/// `ZERO_MESSAGE_OPEN` is enabled as well.
+/// Without `ZERO_MESSAGE_OPENDIR`, every opened directory gets a handle so directory ioctls
+/// dispatch through `find_handle` rather than falling back to the directory's inode.
 fn check_always_cache_dir_ioctl_has_handle(cfg: Config) {
     let zero_message = FsOptions::ZERO_MESSAGE_OPEN | FsOptions::ZERO_MESSAGE_OPENDIR;
     let offered = zero_message | FsOptions::HAS_IOCTL_DIR;
@@ -1133,12 +1132,18 @@ fn restricted_create_opens_regular_files() {
             None,
         )
         .unwrap();
-    let inode_fd = fs.find_inode(entry.inode).unwrap().as_raw_descriptor();
+    let handle = handle.unwrap();
+    let handle_fd = fs
+        .find_handle(handle, entry.inode)
+        .unwrap()
+        .as_raw_descriptor();
     // SAFETY: `F_GETFL` takes no pointer and the return value is checked.
-    let flags = unsafe { libc::fcntl(inode_fd, libc::F_GETFL) };
+    let flags = unsafe { libc::fcntl(handle_fd, libc::F_GETFL) };
     assert!(flags >= 0);
+    assert_eq!(flags & libc::O_PATH, 0);
+    assert_eq!(flags & libc::O_ACCMODE, libc::O_RDWR);
     assert_eq!(flags & libc::O_NONBLOCK, 0);
-    fs.release(ctx, entry.inode, 0, handle.unwrap(), false, false, None)
+    fs.release(ctx, entry.inode, 0, handle, false, false, None)
         .unwrap();
     assert!(share.path("new.txt").is_file());
 }
