@@ -13,6 +13,8 @@ mod expiring_map;
 mod multikey;
 pub mod passthrough;
 mod policy;
+#[cfg(feature = "arc_quota")]
+mod quota;
 mod read_dir;
 pub mod vhost_user;
 mod worker;
@@ -53,6 +55,8 @@ use devices::VirtioDeviceArgs;
 use devices::VirtioDeviceModule;
 use fuse::Server;
 pub use passthrough::PassthroughFs;
+#[cfg(feature = "arc_quota")]
+pub use quota::start_quota_proxy_thread;
 use remain::sorted;
 use resources::Alloc;
 use serde::Deserialize;
@@ -182,6 +186,13 @@ impl Fs {
             tube: Some(tube),
             workers: Vec::with_capacity(num_workers + 1),
         })
+    }
+
+    #[cfg(feature = "arc_quota")]
+    pub(crate) fn set_quota_tube(&mut self, quota_tube: Tube) {
+        if let Some(fs) = self.fs.as_mut() {
+            fs.set_quota_tube(quota_tube);
+        }
     }
 }
 
@@ -337,8 +348,17 @@ impl VirtioDeviceModule for VirtioFsModule {
         let features = devices::virtio::base_features(cx.protection_type);
         // TODO(chirantan): Use more than one worker once the kernel driver has been fixed to not
         // panic when num_queues > 1.
-        let dev = Fs::new(features, &self.tag, 1, self.cfg.clone(), device_tube)
+        #[allow(unused_mut)]
+        let mut dev = Fs::new(features, &self.tag, 1, self.cfg.clone(), device_tube)
             .context("failed to create fs device")?;
+
+        #[cfg(feature = "arc_quota")]
+        if !self.cfg.privileged_quota_uids.is_empty() {
+            let (quota_host_tube, quota_device_tube) =
+                Tube::pair().context("failed to create quota tube")?;
+            (cx.add_control_tube)(AnyControlTube::FsQuota(quota_host_tube));
+            dev.set_quota_tube(quota_device_tube);
+        }
 
         Ok(Box::new(dev))
     }

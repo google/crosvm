@@ -3202,6 +3202,7 @@ fn process_vm_request(
         AnyControlTube::Device(t) => add_tubes.push(TaggedControlTube::Device(t)),
         AnyControlTube::Disk(_) => panic!("disk tube hotplug not supported"),
         AnyControlTube::Fs(t) => add_tubes.push(TaggedControlTube::Fs(t)),
+        AnyControlTube::FsQuota(_) => panic!("fs quota tube hotplug not supported"),
         AnyControlTube::Gpu(_) => panic!("gpu tube hotplug not supported"),
         AnyControlTube::IrqTube(t) => add_irq_control_tubes.push(t),
         AnyControlTube::PvClock(_) => panic!("pv-clock tube hotplug not supported"),
@@ -3504,6 +3505,7 @@ fn handle_device_control_request(
         AnyControlTube::Device(t) => add_tubes.push(TaggedControlTube::Device(t)),
         AnyControlTube::Disk(_) => panic!("disk tube hotplug not supported"),
         AnyControlTube::Fs(t) => add_tubes.push(TaggedControlTube::Fs(t)),
+        AnyControlTube::FsQuota(_) => panic!("fs quota tube hotplug not supported"),
         AnyControlTube::Gpu(_) => panic!("gpu tube hotplug not supported"),
         AnyControlTube::IrqTube(t) => add_irq_control_tubes.push(t),
         AnyControlTube::PvClock(_) => panic!("pv-clock tube hotplug not supported"),
@@ -3787,6 +3789,8 @@ fn run_control(
     let mut snd_host_tubes = Vec::new();
     let mut irq_control_tubes = Vec::new();
     let mut vm_memory_control_tubes = Vec::new();
+    #[cfg(feature = "arc_quota")]
+    let mut fs_quota_control_tubes = Vec::new();
     let mut control_tubes = Vec::new();
     for t in all_control_tubes {
         match t {
@@ -3800,6 +3804,10 @@ fn run_control(
             AnyControlTube::Device(t) => control_tubes.push(TaggedControlTube::Device(t)),
             AnyControlTube::Disk(t) => disk_host_tubes.push(t),
             AnyControlTube::Fs(t) => control_tubes.push(TaggedControlTube::Fs(t)),
+            #[cfg(feature = "arc_quota")]
+            AnyControlTube::FsQuota(t) => fs_quota_control_tubes.push(t),
+            #[cfg(not(feature = "arc_quota"))]
+            AnyControlTube::FsQuota(_) => unreachable!(),
             #[cfg(feature = "gpu")]
             AnyControlTube::Gpu(t) => {
                 assert!(gpu_control_tube.is_none());
@@ -4204,6 +4212,15 @@ fn run_control(
             }
         })
         .unwrap();
+
+    #[cfg(feature = "arc_quota")]
+    let fs_quota_handler_thread = if !fs_quota_control_tubes.is_empty() {
+        Some(device_virtio_fs::start_quota_proxy_thread(
+            fs_quota_control_tubes,
+        ))
+    } else {
+        None
+    };
 
     vcpu_thread_barrier.wait();
 
@@ -4626,6 +4643,9 @@ fn run_control(
     // Explicitly drop the VM structure here to allow the devices to clean up before the
     // control sockets are closed when this function exits.
     mem::drop(linux);
+
+    #[cfg(feature = "arc_quota")]
+    mem::drop(fs_quota_handler_thread);
 
     // Shut down the VM memory handler thread. This must happen after the potential device worker
     // threads(including the vhost device request handler threads) exit, because device worker

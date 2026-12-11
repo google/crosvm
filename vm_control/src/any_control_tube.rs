@@ -17,6 +17,8 @@ pub enum AnyControlTube {
     Disk(Tube),
     /// Receives `FsMappingRequest`.
     Fs(Tube),
+    /// Receives `FsQuotaRequest` from sandboxed virtio-fs workers.
+    FsQuota(Tube),
     // Sends `GpuControlCommand`.
     Gpu(Tube),
     /// Receives `IrqHandlerRequest`.

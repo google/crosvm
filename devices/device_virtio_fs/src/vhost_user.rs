@@ -195,6 +195,7 @@ impl FsBackend {
         skip_pivot_root: bool,
         cfg: Option<Config>,
         allowlist_socket_fd: Option<RawDescriptor>,
+        #[cfg(feature = "arc_quota")] quota_tube: Option<Tube>,
     ) -> anyhow::Result<Self> {
         if tag.len() > FS_MAX_TAG_LEN {
             bail!(
@@ -216,6 +217,10 @@ impl FsBackend {
 
         // Use default passthroughfs config
         let mut fs = PassthroughFs::new(tag, cfg)?;
+        #[cfg(feature = "arc_quota")]
+        if let Some(quota_tube) = quota_tube {
+            fs.set_quota_tube(quota_tube);
+        }
         match shared_dir {
             SharedDir::Path(shared_dir) =>
             {

@@ -189,12 +189,26 @@ pub fn start_device(mut opts: Options) -> anyhow::Result<()> {
         allowlist_listener_fd = Some(fd);
     }
 
+    #[cfg(feature = "arc_quota")]
+    let (quota_host_tube, quota_device_tube) = if opts
+        .cfg
+        .as_ref()
+        .is_some_and(|cfg| !cfg.privileged_quota_uids.is_empty())
+    {
+        let (host_tube, device_tube) = base::Tube::pair().context("failed to create quota tube")?;
+        (Some(host_tube), Some(device_tube))
+    } else {
+        (None, None)
+    };
+
     let mut fs_device = FsBackend::new(
         &opts.tag,
         shared_dir,
         opts.skip_pivot_root,
         opts.cfg,
         allowlist_listener_fd,
+        #[cfg(feature = "arc_quota")]
+        quota_device_tube,
     )?;
 
     let mut keep_rds = fs_device.keep_rds.clone();
@@ -223,6 +237,11 @@ pub fn start_device(mut opts: Options) -> anyhow::Result<()> {
 
     match pid {
         0 => {
+            // `quota_host_tube` was not in `keep_rds`, so `jail.fork()` already closed its fd in
+            // the child process. Forget it immediately before opening any new descriptors so
+            // `Drop` never closes an already-closed or reused fd.
+            #[cfg(feature = "arc_quota")]
+            std::mem::forget(quota_host_tube);
             // Child process runs the device and exits, not returns.
             fs_device.start_allowlist_listener();
             // `PassthroughFs` and `GuestMemory` destructors are slow (b/440937769), so call
@@ -239,11 +258,24 @@ pub fn start_device(mut opts: Options) -> anyhow::Result<()> {
             unreachable!("fork error must have been handled in jail_and_fork()");
         }
         _ => {
-            // fs_device is not needed in the parent process.
+            // fs_device is not needed in the parent process. Dropping it also closes the parent's
+            // copy of `quota_device_tube` so only the child holds that end.
             drop(fs_device);
+
+            // Serve quota requests from the sandboxed child over Tube in the unsandboxed parent
+            // while waiting for the child to exit.
+            #[cfg(feature = "arc_quota")]
+            let quota_proxy_thread =
+                quota_host_tube.map(|tube| crate::quota::start_quota_proxy_thread(vec![tube]));
 
             let (_child_pid, status) =
                 wait_for_pid(pid, 0).context("failed to wait for child process")?;
+
+            // Explicitly join the proxy thread before potentially panicking or bailing on the
+            // child's exit status so thread teardown never runs during stack unwinding.
+            #[cfg(feature = "arc_quota")]
+            drop(quota_proxy_thread);
+
             if let Some(signal) = status.signal() {
                 panic!("Child process {pid} was killed by signal {signal}");
             }
@@ -453,9 +485,17 @@ mod tests {
         .unwrap();
         let (shared_dir, jail_dir_path) = resolve_shared_dir(&opts).unwrap();
         assert!(jail_dir_path.is_none());
-        let err = FsBackend::new("t", shared_dir, true, None, None)
-            .err()
-            .expect("expected ENOTDIR");
+        let err = FsBackend::new(
+            "t",
+            shared_dir,
+            true,
+            None,
+            None,
+            #[cfg(feature = "arc_quota")]
+            None,
+        )
+        .err()
+        .expect("expected ENOTDIR");
         let io_err = err.downcast_ref::<std::io::Error>().unwrap();
         assert_eq!(io_err.raw_os_error(), Some(libc::ENOTDIR));
     }
@@ -490,7 +530,16 @@ mod tests {
         };
         assert_ne!(dup_fd, inheritable_dir.as_raw_descriptor());
 
-        let backend = FsBackend::new("t", shared_dir, true, None, None).unwrap();
+        let backend = FsBackend::new(
+            "t",
+            shared_dir,
+            true,
+            None,
+            None,
+            #[cfg(feature = "arc_quota")]
+            None,
+        )
+        .unwrap();
         assert!(backend.keep_rds.contains(&dup_fd));
     }
 }

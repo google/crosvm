@@ -1332,6 +1332,9 @@ fn run_control(
             AnyControlTube::Fs(_) => {
                 unimplemented!("fs control tube not supported on Windows");
             }
+            AnyControlTube::FsQuota(_) => {
+                unimplemented!("fs quota control tube not supported on Windows");
+            }
             #[cfg(feature = "gpu")]
             AnyControlTube::Gpu(t) => {
                 assert!(gpu_control_tube.is_none());

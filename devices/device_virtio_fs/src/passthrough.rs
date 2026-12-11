@@ -53,6 +53,8 @@ use base::IoctlNr;
 use base::Protection;
 use base::RawDescriptor;
 use base::SafeDescriptor;
+#[cfg(feature = "arc_quota")]
+use base::Tube;
 use fuse::filesystem::Context;
 use fuse::filesystem::DirectoryIterator;
 use fuse::filesystem::Entry;
@@ -71,15 +73,7 @@ use fuse::filesystem::O_TMPFILE_BIT;
 use fuse::filesystem::ROOT_ID;
 use fuse::sys::WRITE_KILL_PRIV;
 use fuse::Mapper;
-#[cfg(feature = "arc_quota")]
-use protobuf::Message;
 use sync::Mutex;
-#[cfg(feature = "arc_quota")]
-use system_api::client::OrgChromiumSpaced;
-#[cfg(feature = "arc_quota")]
-use system_api::spaced::SetProjectIdReply;
-#[cfg(feature = "arc_quota")]
-use system_api::spaced::SetProjectInheritanceFlagReply;
 use zerocopy::FromBytes;
 use zerocopy::FromZeros;
 use zerocopy::Immutable;
@@ -104,6 +98,12 @@ use crate::config::PermissionData;
 use crate::expiring_map::ExpiringMap;
 use crate::multikey::MultikeyBTreeMap;
 use crate::policy::Policy;
+#[cfg(feature = "arc_quota")]
+use crate::quota::is_android_project_id;
+#[cfg(feature = "arc_quota")]
+use crate::quota::FsQuotaRequest;
+#[cfg(feature = "arc_quota")]
+use crate::quota::FsQuotaResponse;
 use crate::read_dir::ReadDir;
 
 // RESOLVE_* constants are missing in libc crate for some targets (e.g. Android).
@@ -125,10 +125,6 @@ const FSCRYPT_KEY_IDENTIFIER_SIZE: usize = 16;
 
 #[cfg(feature = "arc_quota")]
 const FS_PROJINHERIT_FL: c_int = 0x20000000;
-
-// 25 seconds is the default timeout for dbus-send.
-#[cfg(feature = "arc_quota")]
-const DEFAULT_DBUS_TIMEOUT: Duration = Duration::from_secs(25);
 
 /// Internal utility wrapper for `cros_tracing::trace_event!()` macro with VirtioFS calls.
 macro_rules! fs_trace {
@@ -703,25 +699,6 @@ fn create_or_open<T>(
     Err(io::Error::from_raw_os_error(libc::EAGAIN))
 }
 
-#[cfg(feature = "arc_quota")]
-fn is_android_project_id(project_id: u32) -> bool {
-    // The following constants defines the valid range of project ID used by
-    // Android and are taken from android_filesystem_config.h in Android
-    // codebase.
-    //
-    // Project IDs reserved for Android files on external storage. Total 100 IDs
-    // from PROJECT_ID_EXT_DEFAULT (1000) are reserved.
-    const PROJECT_ID_FOR_ANDROID_FILES: std::ops::RangeInclusive<u32> = 1000..=1099;
-    // Project IDs reserved for Android apps.
-    // The lower-limit of the range is PROJECT_ID_EXT_DATA_START.
-    // The upper-limit of the range differs before and after T. Here we use that
-    // of T (PROJECT_ID_APP_CACHE_END) as it is larger.
-    const PROJECT_ID_FOR_ANDROID_APPS: std::ops::RangeInclusive<u32> = 20000..=69999;
-
-    PROJECT_ID_FOR_ANDROID_FILES.contains(&project_id)
-        || PROJECT_ID_FOR_ANDROID_APPS.contains(&project_id)
-}
-
 /// Per-directory cache for `PassthroughFs::ascii_casefold_lookup()`.
 ///
 /// The key of the underlying `BTreeMap` is a lower-cased file name in the direcoty.
@@ -873,11 +850,10 @@ pub struct PassthroughFs {
     // Whether zero message opendir is supported by the kernel driver.
     zero_message_opendir: AtomicBool,
 
-    // Used to communicate with other processes using D-Bus.
+    // IPC tube used to proxy quota requests (`SetProjectId` / `SetProjectInheritanceFlag`) to the
+    // unsandboxed parent process instead of exposing a raw host D-Bus socket inside the sandbox.
     #[cfg(feature = "arc_quota")]
-    dbus_connection: Option<Mutex<dbus::blocking::Connection>>,
-    #[cfg(feature = "arc_quota")]
-    dbus_fd: Option<std::os::unix::io::RawFd>,
+    quota_tube: Option<Mutex<Tube>>,
 
     // Time-expiring cache for `ascii_casefold_lookup()`.
     // The key is an inode of a directory, and the value is a cache for the directory.
@@ -929,28 +905,6 @@ impl std::fmt::Debug for PassthroughFs {
 
 impl PassthroughFs {
     pub fn new(tag: &str, cfg: Config) -> io::Result<PassthroughFs> {
-        Self::new_internal(
-            tag,
-            cfg,
-            #[cfg(all(test, feature = "arc_quota"))]
-            None,
-        )
-    }
-
-    #[cfg(all(test, feature = "arc_quota"))]
-    fn new_with_dbus_address(
-        tag: &str,
-        cfg: Config,
-        dbus_address: &str,
-    ) -> io::Result<PassthroughFs> {
-        Self::new_internal(tag, cfg, Some(dbus_address))
-    }
-
-    fn new_internal(
-        tag: &str,
-        cfg: Config,
-        #[cfg(all(test, feature = "arc_quota"))] dbus_address: Option<&str>,
-    ) -> io::Result<PassthroughFs> {
         // SAFETY: this doesn't modify any memory and we check the return value.
         let raw_descriptor = syscall!(unsafe {
             libc::openat64(
@@ -959,34 +913,6 @@ impl PassthroughFs {
                 libc::O_PATH | libc::O_NOFOLLOW | libc::O_CLOEXEC,
             )
         })?;
-
-        // Privileged UIDs can use D-Bus to perform some operations.
-        #[cfg(feature = "arc_quota")]
-        let (dbus_connection, dbus_fd) = if cfg.privileged_quota_uids.is_empty() {
-            (None, None)
-        } else {
-            #[cfg(test)]
-            let mut channel = match dbus_address {
-                Some(address) => {
-                    let mut ch =
-                        dbus::channel::Channel::open_private(address).map_err(io::Error::other)?;
-                    ch.register().map_err(io::Error::other)?;
-                    ch
-                }
-                None => dbus::channel::Channel::get_private(dbus::channel::BusType::System)
-                    .map_err(io::Error::other)?,
-            };
-            #[cfg(not(test))]
-            let mut channel = dbus::channel::Channel::get_private(dbus::channel::BusType::System)
-                .map_err(io::Error::other)?;
-            channel.set_watch_enabled(true);
-            let dbus_fd = channel.watch().fd;
-            channel.set_watch_enabled(false);
-            (
-                Some(Mutex::new(dbus::blocking::Connection::from(channel))),
-                Some(dbus_fd),
-            )
-        };
 
         // SAFETY: safe because we just opened this descriptor.
         let proc = unsafe { File::from_raw_descriptor(raw_descriptor) };
@@ -1016,9 +942,7 @@ impl PassthroughFs {
             zero_message_opendir: AtomicBool::new(false),
 
             #[cfg(feature = "arc_quota")]
-            dbus_connection,
-            #[cfg(feature = "arc_quota")]
-            dbus_fd,
+            quota_tube: None,
             expiring_casefold_lookup_caches,
             #[cfg(feature = "fs_permission_translation")]
             permission_paths: RwLock::new(Vec::new()),
@@ -1125,14 +1049,19 @@ impl PassthroughFs {
         &self.cfg
     }
 
+    #[cfg(feature = "arc_quota")]
+    pub(crate) fn set_quota_tube(&mut self, tube: Tube) {
+        self.quota_tube = Some(Mutex::new(tube));
+    }
+
     pub fn keep_rds(&self) -> Vec<RawDescriptor> {
         let mut keep_rds = vec![self.proc.as_raw_descriptor()];
         if let RootDir::Fd(ref fd) = self.root_dir {
             keep_rds.push(fd.as_raw_descriptor());
         }
         #[cfg(feature = "arc_quota")]
-        if let Some(fd) = self.dbus_fd {
-            keep_rds.push(fd);
+        if let Some(tube) = &self.quota_tube {
+            keep_rds.push(tube.lock().as_raw_descriptor());
         }
         keep_rds
     }
@@ -1743,31 +1672,32 @@ impl PassthroughFs {
     }
 
     #[cfg(feature = "arc_quota")]
+    fn send_quota_request(tube: &Mutex<Tube>, req: &FsQuotaRequest) -> io::Result<()> {
+        let tube = tube.lock();
+        tube.send(req).map_err(|e| {
+            error!("failed to send FsQuotaRequest to quota proxy: {e}");
+            io::Error::from_raw_os_error(libc::EIO)
+        })?;
+        match tube.recv::<FsQuotaResponse>() {
+            Ok(FsQuotaResponse::Ok) => Ok(()),
+            Ok(FsQuotaResponse::Err(errno)) => Err(io::Error::from_raw_os_error(errno)),
+            Err(e) => {
+                error!("failed to receive FsQuotaResponse from quota proxy: {e}");
+                Err(io::Error::from_raw_os_error(libc::EIO))
+            }
+        }
+    }
+
+    #[cfg(feature = "arc_quota")]
     fn set_project_id(&self, data: &dyn AsRawDescriptor, project_id: u32) -> io::Result<()> {
-        let Some(dbus_connection) = self.dbus_connection.as_ref() else {
+        let Some(tube) = self.quota_tube.as_ref() else {
             return Ok(());
         };
         if !is_android_project_id(project_id) {
             return Err(io::Error::from_raw_os_error(libc::EINVAL));
         }
-        let connection = dbus_connection.lock();
-        let proxy = connection.with_proxy(
-            "org.chromium.Spaced",
-            "/org/chromium/Spaced",
-            DEFAULT_DBUS_TIMEOUT,
-        );
-        let file_clone = base::SafeDescriptor::try_from(data)?;
-        match proxy.set_project_id(file_clone.into(), project_id) {
-            Ok(r) => {
-                let r = SetProjectIdReply::parse_from_bytes(&r)
-                    .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-                if !r.success {
-                    return Err(io::Error::from_raw_os_error(r.error));
-                }
-                Ok(())
-            }
-            Err(e) => Err(io::Error::other(e)),
-        }
+        let file = SafeDescriptor::try_from(data)?;
+        Self::send_quota_request(tube, &FsQuotaRequest::SetProjectId { file, project_id })
     }
 
     #[cfg(feature = "arc_quota")]
@@ -1776,27 +1706,14 @@ impl PassthroughFs {
         data: &dyn AsRawDescriptor,
         enable: bool,
     ) -> io::Result<()> {
-        let Some(dbus_connection) = self.dbus_connection.as_ref() else {
+        let Some(tube) = self.quota_tube.as_ref() else {
             return Ok(());
         };
-        let connection = dbus_connection.lock();
-        let proxy = connection.with_proxy(
-            "org.chromium.Spaced",
-            "/org/chromium/Spaced",
-            DEFAULT_DBUS_TIMEOUT,
-        );
-        let file_clone = base::SafeDescriptor::try_from(data)?;
-        match proxy.set_project_inheritance_flag(file_clone.into(), enable) {
-            Ok(r) => {
-                let r = SetProjectInheritanceFlagReply::parse_from_bytes(&r)
-                    .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-                if !r.success {
-                    return Err(io::Error::from_raw_os_error(r.error));
-                }
-                Ok(())
-            }
-            Err(e) => Err(io::Error::other(e)),
-        }
+        let file = SafeDescriptor::try_from(data)?;
+        Self::send_quota_request(
+            tube,
+            &FsQuotaRequest::SetProjectInheritanceFlag { file, enable },
+        )
     }
 
     fn set_fsxattr<R: io::Read>(
