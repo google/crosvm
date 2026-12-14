@@ -213,6 +213,25 @@ fn supported_formats(backend: StreamSourceBackend) -> u64 {
     SUPPORTED_FORMATS
 }
 
+/// Returns whether `VIRTIO_SND_R_PCM_START` should wait for the PCM worker to open the host
+/// stream before replying.
+///
+/// Windows opens host streams eagerly in `PREPARE`. `AAudio` currently opens streams synchronously
+/// on the audio executor thread, so `START_OPEN_TIMEOUT` cannot fire while AAudio is blocked
+/// (e.g. during an `audioserver` outage); skip waiting on `START` until `android_audio`
+/// implements non-blocking async stream creation.
+#[cfg_attr(not(all(unix, feature = "audio_aaudio")), allow(unused_variables))]
+fn wait_for_stream_open_on_start(backend: StreamSourceBackend) -> bool {
+    if cfg!(windows) {
+        return false;
+    }
+    #[cfg(all(unix, feature = "audio_aaudio"))]
+    if backend == StreamSourceBackend::Sys(crate::sys::StreamSourceBackend::AAUDIO) {
+        return false;
+    }
+    true
+}
+
 // Response from pcm_worker to pcm_queue
 pub struct PcmResponse {
     pub(crate) desc_chain: DescriptorChain,
@@ -302,6 +321,7 @@ pub(crate) fn create_stream_info_builders(
     keep_rds: &mut Vec<RawDescriptor>,
     card_index: usize,
 ) -> Result<Vec<StreamInfoBuilder>, Error> {
+    let wait_on_start = wait_for_stream_open_on_start(params.backend);
     Ok(create_stream_source_generators(params, snd_data, keep_rds)?
         .into_iter()
         .map(Arc::new)
@@ -310,6 +330,7 @@ pub(crate) fn create_stream_info_builders(
             let device_params = params.get_device_params(pcm_info).unwrap_or_default();
             StreamInfo::builder(generator, card_index)
                 .effects(device_params.effects.unwrap_or_default())
+                .wait_for_stream_open_on_start(wait_on_start)
         })
         .collect())
 }
@@ -1070,6 +1091,22 @@ mod tests {
                 1 << VIRTIO_SND_PCM_FMT_S16 | 1 << VIRTIO_SND_PCM_FMT_S32
             );
         }
+    }
+
+    #[test]
+    fn test_wait_for_stream_open_on_start_backend_policy() {
+        assert_eq!(
+            wait_for_stream_open_on_start(StreamSourceBackend::NULL),
+            !cfg!(windows)
+        );
+        #[cfg(all(unix, feature = "audio_cras"))]
+        assert!(wait_for_stream_open_on_start(StreamSourceBackend::Sys(
+            crate::sys::StreamSourceBackend::CRAS,
+        )));
+        #[cfg(all(unix, feature = "audio_aaudio"))]
+        assert!(!wait_for_stream_open_on_start(StreamSourceBackend::Sys(
+            crate::sys::StreamSourceBackend::AAUDIO,
+        )));
     }
 
     #[test]

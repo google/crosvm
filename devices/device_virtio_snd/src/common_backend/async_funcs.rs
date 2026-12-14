@@ -18,6 +18,8 @@ use audio_streams::BoxError;
 use base::debug;
 use base::error;
 use base::info;
+use base::warn;
+use cros_async::block_on;
 use cros_async::sync::Condvar;
 use cros_async::sync::RwLock as AsyncRwLock;
 use cros_async::AsyncTube;
@@ -32,6 +34,7 @@ use futures::channel::mpsc;
 use futures::channel::oneshot;
 use futures::pin_mut;
 use futures::select;
+use futures::select_biased;
 use futures::FutureExt;
 use futures::SinkExt;
 use futures::StreamExt;
@@ -55,6 +58,14 @@ use crate::common_backend::PcmResponse;
 use crate::constants::*;
 use crate::layout::*;
 
+/// Maximum time `VIRTIO_SND_R_PCM_START` waits for the PCM worker to finish opening the host
+/// audio stream before falling back to completing `START` asynchronously.
+///
+/// Kept safely below Linux guest `virtio_snd`'s 1000 ms `virtsnd_msg_timeout_ms` so >1 s backend
+/// opens (e.g. slow Bluetooth negotiation or audio daemon restarts) do not trigger `-ETIMEDOUT` /
+/// `snd_pcm_undo_start()` cascades, while still covering ~500 ms cold DSP wakes.
+const START_OPEN_TIMEOUT: Duration = Duration::from_millis(700);
+
 /// Trait to wrap system specific helpers for reading from the start point capture buffer.
 #[async_trait(?Send)]
 pub trait CaptureBufferReader {
@@ -69,6 +80,11 @@ pub trait CaptureBufferReader {
     fn start(&mut self) -> Result<(), BoxError> {
         Ok(())
     }
+
+    /// Completes any asynchronous host capture stream initialization requested by `start()`.
+    /// Default implementation is a no-op for backends that open synchronously in `PREPARE` or
+    /// `start()`.
+    async fn ensure_started(&mut self, _ex: &Executor) {}
 
     /// Stops the underlying capture stream. Default implementation is a no-op.
     ///
@@ -99,7 +115,7 @@ pub trait PlaybackBufferWriter {
 }
 
 #[derive(Debug)]
-enum VirtioSndPcmCmd {
+pub(crate) enum VirtioSndPcmCmd {
     SetParams { set_params: SetParams },
     Prepare,
     Start,
@@ -121,7 +137,7 @@ impl fmt::Display for VirtioSndPcmCmd {
 }
 
 #[derive(ThisError, Debug)]
-enum VirtioSndPcmCmdError {
+pub(crate) enum VirtioSndPcmCmdError {
     #[error("SetParams requires additional parameters")]
     SetParams,
     #[error("Invalid virtio snd command code")]
@@ -145,7 +161,7 @@ impl TryFrom<u32> for VirtioSndPcmCmd {
 
 // Returns true if the operation is successful. Returns error if there is
 // a runtime/internal error
-async fn process_pcm_ctrl(
+pub(crate) async fn process_pcm_ctrl(
     ex: &Executor,
     tx_send: &mpsc::UnboundedSender<PcmResponse>,
     rx_send: &mpsc::UnboundedSender<PcmResponse>,
@@ -154,9 +170,11 @@ async fn process_pcm_ctrl(
     writer: &mut Writer,
     stream_id: usize,
     card_index: usize,
+    reset_signal: Option<&(AsyncRwLock<bool>, Condvar)>,
+    start_open_timeout: Duration,
 ) -> Result<(), Error> {
-    let streams = streams.read_lock().await;
-    let mut stream = match streams.get(stream_id) {
+    let streams_guard = streams.read_lock().await;
+    let mut stream = match streams_guard.get(stream_id) {
         Some(stream_info) => stream_info.lock().await,
         None => {
             error!(
@@ -171,6 +189,7 @@ async fn process_pcm_ctrl(
 
     debug!("[Card {}] {} for stream id={}", card_index, cmd, stream_id);
 
+    let prev_state = stream.state;
     let result = match cmd {
         VirtioSndPcmCmd::SetParams { set_params } => {
             let result = stream.set_params(set_params).await;
@@ -187,6 +206,69 @@ async fn process_pcm_ctrl(
         VirtioSndPcmCmd::Stop => stream.stop().await,
         VirtioSndPcmCmd::Release => stream.release().await,
     };
+
+    let start_wait_signal = (matches!(cmd, VirtioSndPcmCmd::Start)
+        && result.is_ok()
+        && !stream.just_reset
+        && stream.wait_for_stream_open_on_start)
+        .then(|| stream.status_signal.clone());
+    // Release stream locks before awaiting the host open so `handle_pcm_queue` can continue
+    // forwarding descriptors for all streams while the host stream opens.
+    drop(stream);
+    drop(streams_guard);
+
+    if let Some(status_signal) = start_wait_signal {
+        let on_reset = await_reset_signal(reset_signal).fuse();
+        let wait_ready = status_signal.wait_until_stream_ready().fuse();
+        let on_timeout = async {
+            if !start_open_timeout.is_zero() {
+                if let Err(e) = TimerAsync::sleep(ex, start_open_timeout).await {
+                    error!("Failed to sleep for PCM START open timeout: {}", e);
+                    futures::future::pending::<()>().await;
+                }
+            }
+        }
+        .fuse();
+        pin_mut!(on_reset, wait_ready, on_timeout);
+        let io_err = select_biased! {
+            _ = on_reset => {
+                warn!(
+                    "[Card {}] {} for stream id={} aborted by device reset. Error code: VIRTIO_SND_S_IO_ERR.",
+                    card_index, cmd, stream_id
+                );
+                true
+            }
+            ready = wait_ready => {
+                if !ready {
+                    error!(
+                        "[Card {}] {} for stream id={} failed: PCM worker exited. Error code: VIRTIO_SND_S_IO_ERR.",
+                        card_index, cmd, stream_id
+                    );
+                    let streams_guard = streams.read_lock().await;
+                    if let Some(stream_info) = streams_guard.get(stream_id) {
+                        let mut stream = stream_info.lock().await;
+                        if stream.state == VIRTIO_SND_R_PCM_START && !stream.just_reset {
+                            stream.state = prev_state;
+                        }
+                    }
+                }
+                !ready
+            }
+            _ = on_timeout => {
+                warn!(
+                    "[Card {}] {} for stream id={} timed out waiting for host stream open; continuing asynchronously.",
+                    card_index, cmd, stream_id
+                );
+                false
+            }
+        };
+        if io_err {
+            return writer
+                .write_obj(VIRTIO_SND_S_IO_ERR)
+                .map_err(Error::WriteResponse);
+        }
+    }
+
     match result {
         Ok(_) => writer
             .write_obj(VIRTIO_SND_S_OK)
@@ -349,6 +431,18 @@ fn update_capture_stream_state(
     }
 }
 
+/// Ensures `status_signal` transitions to `WorkerStatus::Quit` even if the PCM worker unwinds
+/// on panic or is dropped early, so `VIRTIO_SND_R_PCM_START` waiters never hang.
+struct WorkerQuitGuard(Option<Rc<WorkerStatusSignal>>);
+
+impl Drop for WorkerQuitGuard {
+    fn drop(&mut self) {
+        if let Some(status_signal) = self.0.take() {
+            block_on(status_signal.set(WorkerStatus::Quit));
+        }
+    }
+}
+
 /// Start a pcm worker that receives descriptors containing PCM frames (audio data) from the tx/rx
 /// queue, and forward them to CRAS. One pcm worker per stream.
 ///
@@ -365,6 +459,7 @@ pub async fn start_pcm_worker(
     muted: Rc<AtomicBool>,
     release_signal: Rc<(AsyncRwLock<bool>, Condvar)>,
 ) -> Result<(), Error> {
+    let mut quit_guard = WorkerQuitGuard(Some(status_signal.clone()));
     let res = pcm_worker_loop(
         ex,
         dstream,
@@ -378,6 +473,7 @@ pub async fn start_pcm_worker(
     )
     .await;
     status_signal.set(WorkerStatus::Quit).await;
+    quit_guard.0 = None;
     if res.is_err() {
         error!(
             "[Card {}] pcm_worker error: {:#?}. Draining desc_receiver",
@@ -415,6 +511,8 @@ async fn pcm_worker_loop(
     }
     .fuse();
     pin_mut!(on_release);
+    #[cfg(any(target_os = "android", target_os = "linux"))]
+    let mut stream_ready_signaled = false;
 
     match dstream {
         DirectionalStream::Output(mut sys_direction_output) => loop {
@@ -425,12 +523,39 @@ async fn pcm_worker_loop(
             }
             #[cfg(any(target_os = "android", target_os = "linux"))]
             {
-                let current_status = status_signal.get().await;
+                let current_status = status_signal.take_status_for_worker().await;
                 match current_status {
                     WorkerStatus::Running => {
-                        sys_direction_output.async_playback_buffer_stream.start();
+                        let stream = &mut sys_direction_output.async_playback_buffer_stream;
+                        stream.start();
+                        if !stream_ready_signaled {
+                            let released = {
+                                let ensure_fut = stream.ensure_started(&ex).fuse();
+                                // No host stream or period buffer is in flight yet, so cancel
+                                // immediately on release instead of waiting for `on_release`'s
+                                // 2-period grace sleep.
+                                let on_release_immediate =
+                                    await_reset_signal(Some(&*release_signal)).fuse();
+                                pin_mut!(ensure_fut, on_release_immediate);
+                                select_biased! {
+                                    _ = on_release_immediate => true,
+                                    _ = ensure_fut => false,
+                                }
+                            };
+                            if released {
+                                stream.stop();
+                                drain_desc_receiver(desc_receiver, sender).await?;
+                                break Ok(());
+                            }
+                            if status_signal.mark_stream_ready_if_running().await {
+                                stream_ready_signaled = true;
+                            } else {
+                                continue;
+                            }
+                        }
                     }
                     WorkerStatus::Pause => {
+                        stream_ready_signaled = false;
                         sys_direction_output.async_playback_buffer_stream.stop();
                         let wait_fut = status_signal.wait_while_paused().fuse();
                         pin_mut!(wait_fut);
@@ -527,7 +652,7 @@ async fn pcm_worker_loop(
             let mut stream_state = CaptureStreamState::Stopped;
             let res = async {
                 loop {
-                    let current_status = status_signal.get().await;
+                    let current_status = status_signal.take_status_for_worker().await;
                     update_capture_stream_state(
                         buffer_reader.as_mut(),
                         &mut stream_state,
@@ -539,6 +664,10 @@ async fn pcm_worker_loop(
                         break Ok(());
                     }
                     if current_status == WorkerStatus::Pause {
+                        #[cfg(any(target_os = "android", target_os = "linux"))]
+                        {
+                            stream_ready_signaled = false;
+                        }
                         let wait_fut = status_signal.wait_while_paused().fuse();
                         pin_mut!(wait_fut);
                         select! {
@@ -548,6 +677,36 @@ async fn pcm_worker_loop(
                             },
                             _ = wait_fut => continue,
                         };
+                    }
+                    #[cfg(any(target_os = "android", target_os = "linux"))]
+                    if !stream_ready_signaled {
+                        if stream_state == CaptureStreamState::Started {
+                            let released = {
+                                let ensure_fut = buffer_reader.ensure_started(&ex).fuse();
+                                let on_release_immediate =
+                                    await_reset_signal(Some(&*release_signal)).fuse();
+                                pin_mut!(ensure_fut, on_release_immediate);
+                                select_biased! {
+                                    _ = on_release_immediate => true,
+                                    _ = ensure_fut => false,
+                                }
+                            };
+                            if released {
+                                update_capture_stream_state(
+                                    buffer_reader.as_mut(),
+                                    &mut stream_state,
+                                    WorkerStatus::Quit,
+                                    card_index,
+                                );
+                                drain_desc_receiver(desc_receiver, sender).await?;
+                                break Ok(());
+                            }
+                        }
+                        if status_signal.mark_stream_ready_if_running().await {
+                            stream_ready_signaled = true;
+                        } else {
+                            continue;
+                        }
                     }
 
                     let next_buf = buffer_reader.get_next_capture_period(&ex).fuse();
@@ -888,7 +1047,7 @@ pub async fn handle_ctrl_queue(
             let next_async = queue.next_async(queue_event).fuse();
             pin_mut!(next_async);
 
-            select! {
+            select_biased! {
                 _ = on_reset => break,
                 res = next_async => res.map_err(Error::Async)?,
             }
@@ -982,6 +1141,8 @@ pub async fn handle_ctrl_queue(
                         writer,
                         stream_id,
                         card_index,
+                        reset_signal,
+                        START_OPEN_TIMEOUT,
                     )
                     .await
                 }
@@ -1004,7 +1165,16 @@ pub async fn handle_ctrl_queue(
                         }
                     };
                     process_pcm_ctrl(
-                        ex, &tx_send, &rx_send, streams, cmd, writer, stream_id, card_index,
+                        ex,
+                        &tx_send,
+                        &rx_send,
+                        streams,
+                        cmd,
+                        writer,
+                        stream_id,
+                        card_index,
+                        reset_signal,
+                        START_OPEN_TIMEOUT,
                     )
                     .await
                     .and(Ok(()))?;

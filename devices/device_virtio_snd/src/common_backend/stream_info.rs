@@ -54,6 +54,7 @@ pub struct StreamInfoBuilder {
     stream_source_generator: Arc<SysAudioStreamSourceGenerator>,
     effects: Vec<StreamEffect>,
     card_index: usize,
+    wait_for_stream_open_on_start: bool,
     #[cfg(windows)]
     audio_client_guid: Option<String>,
 }
@@ -72,6 +73,7 @@ impl StreamInfoBuilder {
             stream_source_generator,
             effects: vec![],
             card_index,
+            wait_for_stream_open_on_start: !cfg!(windows),
             #[cfg(windows)]
             audio_client_guid: None,
         }
@@ -81,6 +83,13 @@ impl StreamInfoBuilder {
     /// [`StreamInfo::prepare()`]. The default value is no effects.
     pub fn effects(mut self, effects: Vec<StreamEffect>) -> Self {
         self.effects = effects;
+        self
+    }
+
+    /// Controls whether `VIRTIO_SND_R_PCM_START` waits for the PCM worker to open the host audio
+    /// stream before replying.
+    pub fn wait_for_stream_open_on_start(mut self, wait: bool) -> Self {
+        self.wait_for_stream_open_on_start = wait;
         self
     }
 
@@ -96,43 +105,97 @@ impl StreamInfoBuilder {
     }
 }
 
-/// Shared PCM worker status paired with a [`Condvar`] to wake paused workers on transitions.
+struct WorkerStatusSignalInner {
+    status: WorkerStatus,
+    /// Whether the PCM worker has finished opening (or falling back from opening) the host audio
+    /// stream for the current run. Cleared when the worker stops the host stream on pause/quit.
+    ///
+    /// Always `true` on Windows, where both playback and capture host streams are opened eagerly
+    /// during `PREPARE` (not lazily in the worker on `START`).
+    stream_ready: bool,
+}
+
+/// Shared PCM worker status paired with a [`Condvar`] to wake paused workers on transitions and
+/// let `VIRTIO_SND_R_PCM_START` wait until the worker has opened the host audio stream.
 pub struct WorkerStatusSignal {
-    status: AsyncRwLock<WorkerStatus>,
+    state: AsyncRwLock<WorkerStatusSignalInner>,
     cvar: Condvar,
 }
 
 impl WorkerStatusSignal {
     pub fn new(status: WorkerStatus) -> Self {
         Self {
-            status: AsyncRwLock::new(status),
+            state: AsyncRwLock::new(WorkerStatusSignalInner {
+                status,
+                // Windows opens host streams eagerly during PREPARE, so the stream is always ready.
+                stream_ready: cfg!(windows),
+            }),
             cvar: Condvar::new(),
         }
     }
 
     pub async fn get(&self) -> WorkerStatus {
-        *self.status.lock().await
+        self.state.lock().await.status
     }
 
     pub async fn set(&self, new_status: WorkerStatus) {
-        let mut status = self.status.lock().await;
-        *status = new_status;
+        let mut state = self.state.lock().await;
+        state.status = new_status;
         self.cvar.notify_all();
     }
 
-    pub async fn set_unless_already_quit(&self, new_status: WorkerStatus) {
-        let mut status = self.status.lock().await;
-        if *status != WorkerStatus::Quit {
-            *status = new_status;
+    /// Updates the worker status unless it has already transitioned to `WorkerStatus::Quit`.
+    /// Returns `false` if the worker had already quit.
+    pub async fn set_unless_already_quit(&self, new_status: WorkerStatus) -> bool {
+        let mut state = self.state.lock().await;
+        if state.status != WorkerStatus::Quit {
+            state.status = new_status;
             self.cvar.notify_all();
+            true
+        } else {
+            false
         }
     }
 
     pub async fn wait_while_paused(&self) {
-        let mut status = self.status.lock().await;
-        while *status == WorkerStatus::Pause {
-            status = self.cvar.wait(status).await;
+        let mut state = self.state.lock().await;
+        while state.status == WorkerStatus::Pause {
+            state = self.cvar.wait(state).await;
         }
+    }
+
+    /// Reads the current worker status, atomically clearing `stream_ready` when the worker is
+    /// about to stop the host stream (`Pause` or `Quit`).
+    pub async fn take_status_for_worker(&self) -> WorkerStatus {
+        let mut state = self.state.lock().await;
+        if !cfg!(windows) && state.status != WorkerStatus::Running {
+            state.stream_ready = false;
+        }
+        state.status
+    }
+
+    /// Marks the host stream ready and wakes `wait_until_stream_ready()` waiters if the worker is
+    /// still `Running`. Returns `false` if the status changed away from `Running` while opening.
+    pub async fn mark_stream_ready_if_running(&self) -> bool {
+        let mut state = self.state.lock().await;
+        if state.status != WorkerStatus::Running {
+            return false;
+        }
+        state.stream_ready = true;
+        self.cvar.notify_all();
+        true
+    }
+
+    /// Waits until the PCM worker has opened (or fallen back from opening) the host stream, or
+    /// until the worker is no longer `Running` (e.g. `Pause` or `Quit`).
+    ///
+    /// Returns `false` if the worker exited (`WorkerStatus::Quit`), `true` otherwise.
+    pub async fn wait_until_stream_ready(&self) -> bool {
+        let mut state = self.state.lock().await;
+        while state.status == WorkerStatus::Running && !state.stream_ready {
+            state = self.cvar.wait(state).await;
+        }
+        state.status != WorkerStatus::Quit
     }
 }
 
@@ -163,6 +226,7 @@ pub struct StreamInfo {
     worker_future: Option<Box<dyn Future<Output = Result<(), Error>> + Unpin>>,
     release_signal: Option<Rc<(AsyncRwLock<bool>, Condvar)>>, // Signal worker on release
     pub(crate) card_index: usize,
+    pub(crate) wait_for_stream_open_on_start: bool,
     ex: Option<Executor>, // Executor provided on `prepare()`. Used on `drop()`.
     #[cfg(windows)]
     pub(crate) playback_stream_cache: Option<(
@@ -243,6 +307,7 @@ impl From<StreamInfoBuilder> for StreamInfo {
             worker_future: None,
             release_signal: None,
             card_index: builder.card_index,
+            wait_for_stream_open_on_start: builder.wait_for_stream_open_on_start,
             ex: None,
             #[cfg(windows)]
             playback_stream_cache: None,
@@ -399,10 +464,14 @@ impl StreamInfo {
             );
             return Err(Error::OperationNotSupported);
         }
-        self.state = VIRTIO_SND_R_PCM_START;
-        self.status_signal
+        if !self
+            .status_signal
             .set_unless_already_quit(WorkerStatus::Running)
-            .await;
+            .await
+        {
+            return Err(Error::PCMWorkerQuittedUnexpectedly);
+        }
+        self.state = VIRTIO_SND_R_PCM_START;
         Ok(())
     }
 
@@ -421,7 +490,8 @@ impl StreamInfo {
             return Err(Error::OperationNotSupported);
         }
         self.state = VIRTIO_SND_R_PCM_STOP;
-        self.status_signal
+        let _ = self
+            .status_signal
             .set_unless_already_quit(WorkerStatus::Pause)
             .await;
         Ok(())
