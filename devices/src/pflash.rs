@@ -112,7 +112,8 @@ impl BusDevice for Pflash {
         let offset = info.offset;
         match &self.state {
             State::ReadArray => {
-                if offset + data.len() as u64 >= self.image_size {
+                let end = offset.checked_add(data.len() as u64);
+                if end.is_none_or(|end| end > self.image_size) {
                     error!("pflash read request beyond disk");
                     return;
                 }
@@ -295,6 +296,38 @@ mod tests {
         let mut got = [0u8; 4];
         pflash.read(off(offset), &mut got[..]);
         assert_eq!(want, got);
+    }
+
+    #[test]
+    fn read_up_to_end_of_image() {
+        let f = empty_image();
+        let mut want = [0xde, 0xad, 0xbe, 0xef];
+        let offset = (IMAGE_SIZE - want.len()) as u64;
+        f.write_all_at_volatile(VolatileSlice::new(&mut want), offset)
+            .unwrap();
+
+        // A read that ends exactly at the end of the image is in bounds.
+        let mut pflash = new(f);
+        let mut got = [0u8; 4];
+        pflash.read(off(offset), &mut got[..]);
+        assert_eq!(want, got);
+
+        let mut got = [0u8; 1];
+        pflash.read(off(IMAGE_SIZE as u64 - 1), &mut got[..]);
+        assert_eq!([0xef], got);
+    }
+
+    #[test]
+    fn read_past_end_of_image() {
+        let mut pflash = new(empty_image());
+
+        // Reads that cross the end of the image are rejected and leave the buffer untouched.
+        let mut got = [0x5au8; 4];
+        pflash.read(off(IMAGE_SIZE as u64 - 3), &mut got[..]);
+        assert_eq!([0x5a; 4], got);
+
+        pflash.read(off(u64::MAX), &mut got[..]);
+        assert_eq!([0x5a; 4], got);
     }
 
     #[test]
