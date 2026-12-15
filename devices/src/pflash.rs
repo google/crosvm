@@ -46,6 +46,11 @@ const COMMAND_READ_ARRAY: u8 = 0xff;
 
 const STATUS_READY: u8 = 0x80;
 
+/// Largest buffer used for a single write while erasing a block. Must be a power of two so that it
+/// evenly divides any block size larger than itself.
+const ERASE_CHUNK_SIZE: usize = 64 * (1 << 10);
+const _: () = assert!(ERASE_CHUNK_SIZE.is_power_of_two());
+
 fn pflash_parameters_default_block_size() -> u32 {
     // 4K
     4 * (1 << 10)
@@ -199,11 +204,19 @@ impl BusDevice for Pflash {
                     return;
                 }
 
-                if let Err(e) = self.image.write_all_at_volatile(
-                    VolatileSlice::new(&mut [0xff].repeat(self.block_size.try_into().unwrap())),
-                    offset,
-                ) {
-                    error!("pflash failed to erase block: {}", e);
+                // Write the erased block in bounded chunks so that the buffer does not scale with
+                // the configured block size. `block_size` and `ERASE_CHUNK_SIZE` are both powers of
+                // two, so the chunk length evenly divides the block size.
+                let block_size = self.block_size as usize;
+                let mut chunk = vec![0xffu8; block_size.min(ERASE_CHUNK_SIZE)];
+                for chunk_offset in (0..block_size).step_by(chunk.len()) {
+                    if let Err(e) = self.image.write_all_at_volatile(
+                        VolatileSlice::new(&mut chunk),
+                        offset + chunk_offset as u64,
+                    ) {
+                        error!("pflash failed to erase block: {}", e);
+                        break;
+                    }
                 }
             }
             _ => {
@@ -257,7 +270,20 @@ impl Suspendable for Pflash {
 
 #[cfg(test)]
 mod tests {
+    use std::fs::File;
+    use std::io;
+    use std::sync::atomic::AtomicUsize;
+    use std::sync::atomic::Ordering;
+    use std::sync::Arc;
+
+    use base::AsRawDescriptors;
     use base::FileReadWriteAtVolatile;
+    use base::FileSetLen;
+    use base::RawDescriptor;
+    use cros_async::Executor;
+    use disk::AsyncDisk;
+    use disk::DiskGetLen;
+    use disk::ToAsyncDisk;
     use tempfile::tempfile;
 
     use super::*;
@@ -395,6 +421,91 @@ mod tests {
         pflash.read(off(offset), &mut got);
         let want = [STATUS_READY; 4];
         assert_eq!(want, got);
+    }
+
+    /// Raw disk image that records the size of the largest single write it receives.
+    #[derive(Debug)]
+    struct WriteSizeRecorder {
+        file: File,
+        max_write: Arc<AtomicUsize>,
+    }
+
+    impl FileReadWriteAtVolatile for WriteSizeRecorder {
+        fn read_at_volatile(&self, slice: VolatileSlice, offset: u64) -> io::Result<usize> {
+            self.file.read_at_volatile(slice, offset)
+        }
+
+        fn write_at_volatile(&self, slice: VolatileSlice, offset: u64) -> io::Result<usize> {
+            self.max_write.fetch_max(slice.size(), Ordering::Relaxed);
+            self.file.write_at_volatile(slice, offset)
+        }
+    }
+
+    impl FileSetLen for WriteSizeRecorder {
+        fn set_len(&self, len: u64) -> io::Result<()> {
+            self.file.set_len(len)
+        }
+    }
+
+    impl DiskGetLen for WriteSizeRecorder {
+        fn get_len(&self) -> io::Result<u64> {
+            self.file.get_len()
+        }
+    }
+
+    impl AsRawDescriptors for WriteSizeRecorder {
+        fn as_raw_descriptors(&self) -> Vec<RawDescriptor> {
+            self.file.as_raw_descriptors()
+        }
+    }
+
+    impl ToAsyncDisk for WriteSizeRecorder {
+        fn to_async_disk(self: Box<Self>, ex: &Executor) -> disk::Result<Box<dyn AsyncDisk>> {
+            Box::new(self.file).to_async_disk(ex)
+        }
+    }
+
+    impl DiskFile for WriteSizeRecorder {}
+
+    #[test]
+    fn erase_large_block_in_bounded_chunks() {
+        const LARGE_BLOCK_SIZE: u32 = 1 << 20; // 1M
+        const _: () = assert!(LARGE_BLOCK_SIZE as usize > ERASE_CHUNK_SIZE);
+
+        // Start from an all-zero image so that the erased block is distinguishable.
+        let file = tempfile().unwrap();
+        file.set_len(IMAGE_SIZE as u64).unwrap();
+        let backing = file.try_clone().unwrap();
+        let max_write = Arc::new(AtomicUsize::new(0));
+        let image = Box::new(WriteSizeRecorder {
+            file,
+            max_write: max_write.clone(),
+        });
+
+        let mut pflash = Pflash::new(image, LARGE_BLOCK_SIZE).unwrap();
+        let offset = LARGE_BLOCK_SIZE as u64;
+        pflash.write(off(offset), &[COMMAND_BLOCK_ERASE]);
+        pflash.write(off(offset), &[COMMAND_BLOCK_ERASE_CONFIRM]);
+
+        // No single write (and so no single buffer) is larger than the chunk size.
+        let max_write = max_write.load(Ordering::Relaxed);
+        assert!(
+            max_write <= ERASE_CHUNK_SIZE,
+            "largest erase write was {max_write} bytes, want at most {ERASE_CHUNK_SIZE}"
+        );
+
+        // The whole block is erased and the neighboring blocks are untouched.
+        let mut block = vec![0u8; LARGE_BLOCK_SIZE as usize];
+        backing
+            .read_exact_at_volatile(VolatileSlice::new(&mut block), offset)
+            .unwrap();
+        assert!(block.iter().all(|&b| b == 0xff));
+        for neighbor in [0, offset * 2] {
+            backing
+                .read_exact_at_volatile(VolatileSlice::new(&mut block), neighbor)
+                .unwrap();
+            assert!(block.iter().all(|&b| b == 0));
+        }
     }
 
     #[test]
