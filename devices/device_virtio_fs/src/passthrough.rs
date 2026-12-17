@@ -1638,6 +1638,9 @@ impl PassthroughFs {
         }
         drop(file);
 
+        // TODO: On Linux >= 6.13, use *xattrat(fd, "", AT_EMPTY_PATH, ...) with a cached ENOSYS
+        // fallback (and matching seccomp policy updates) to avoid ROOT_ID lookup, process_lock,
+        // and fchdir().
         let root = self.find_inode(ROOT_ID)?;
         if std::ptr::eq(inode, root.as_ref()) {
             return Err(ebadf());
