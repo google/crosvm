@@ -289,6 +289,8 @@ impl VhostUserDevice for GpuBackend {
                 // remaining control queue reference from RutabagaFenceHandler.
                 // This allows our worker.queue to be recovered as it has no further references.
                 self.state = None;
+                // The fence state describes the frontend that was just destroyed.
+                self.fence_state.lock().reset();
             }
 
             let queue = match Arc::try_unwrap(worker.queue) {
@@ -368,14 +370,19 @@ mod tests {
     use data_model::Le32;
     use data_model::Le64;
     use vm_memory::GuestAddress;
+    use zerocopy::Immutable;
+    use zerocopy::IntoBytes;
 
     use super::*;
     use crate::virtio::descriptor_chain::VIRTQ_DESC_F_NEXT;
     use crate::virtio::descriptor_chain::VIRTQ_DESC_F_WRITE;
     use crate::virtio::gpu::protocol::virtio_gpu_ctrl_hdr;
+    use crate::virtio::gpu::protocol::virtio_gpu_set_scanout;
     use crate::virtio::gpu::protocol::virtio_gpu_update_cursor;
     use crate::virtio::gpu::protocol::VIRTIO_GPU_CMD_MOVE_CURSOR;
+    use crate::virtio::gpu::protocol::VIRTIO_GPU_CMD_SET_SCANOUT;
     use crate::virtio::gpu::protocol::VIRTIO_GPU_CMD_UPDATE_CURSOR;
+    use crate::virtio::gpu::protocol::VIRTIO_GPU_FLAG_FENCE;
     use crate::virtio::gpu::protocol::VIRTIO_GPU_RESP_ERR_INVALID_RESOURCE_ID;
     use crate::virtio::gpu::protocol::VIRTIO_GPU_RESP_OK_NODATA;
     use crate::virtio::gpu::DisplayBackend;
@@ -434,13 +441,21 @@ mod tests {
         /// Makes a cursor command available and kicks the queue. Like the Linux driver, the
         /// command has no response buffer unless `with_response` is set.
         fn push_cursor_cmd(&mut self, cmd_type: u32, resource_id: u32, with_response: bool) {
+            let mut cmd = virtio_gpu_update_cursor::default();
+            cmd.hdr.type_ = cmd_type.into();
+            cmd.resource_id = resource_id.into();
+            self.push_cmd(cmd, with_response);
+        }
+
+        /// Makes `cmd` available and kicks the queue. The command has no response buffer unless
+        /// `with_response` is set.
+        fn push_cmd<T: IntoBytes + Immutable>(&mut self, cmd: T, with_response: bool) {
+            // The response buffer starts `RESPONSE_OFFSET` bytes into the command's slot.
+            assert!(std::mem::size_of::<T>() as u64 <= RESPONSE_OFFSET);
             let index = self.next_avail;
             let head = (index % MAX_INFLIGHT) * 2;
             let cmd_addr = self.slot_addr(index);
             let resp_addr = cmd_addr + RESPONSE_OFFSET;
-            let mut cmd = virtio_gpu_update_cursor::default();
-            cmd.hdr.type_ = cmd_type.into();
-            cmd.resource_id = resource_id.into();
             self.mem
                 .write_obj_at_addr(cmd, GuestAddress(cmd_addr))
                 .unwrap();
@@ -451,7 +466,7 @@ mod tests {
             let descs = [
                 Desc {
                     addr: Le64::from(cmd_addr),
-                    len: Le32::from(std::mem::size_of::<virtio_gpu_update_cursor>() as u32),
+                    len: Le32::from(std::mem::size_of::<T>() as u32),
                     flags: Le16::from(if with_response { VIRTQ_DESC_F_NEXT } else { 0 }),
                     next: Le16::from(head + 1),
                 },
@@ -662,5 +677,46 @@ mod tests {
             assert!(backend.state.is_none());
             assert!(backend.queue_workers.iter().all(Option::is_none));
         }
+    }
+
+    #[test]
+    fn stop_queue_resets_fence_state() {
+        let (mut backend, mem, [ctrl_queue, _], _) = setup();
+        // `setup()` only returns the driver side of the cursor queue.
+        let mut ctrl = TestQueue {
+            mem: mem.clone(),
+            base: 0,
+            kick_evt: ctrl_queue.event().try_clone().unwrap(),
+            next_avail: 0,
+        };
+        // A fenced command that disables scanout 0.
+        let fenced_cmd = |fence_id: u64| virtio_gpu_set_scanout {
+            hdr: virtio_gpu_ctrl_hdr {
+                type_: VIRTIO_GPU_CMD_SET_SCANOUT.into(),
+                flags: VIRTIO_GPU_FLAG_FENCE.into(),
+                fence_id: fence_id.into(),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+
+        backend.start_queue(0, ctrl_queue, mem.clone()).unwrap();
+        ctrl.push_cmd(fenced_cmd(50), true);
+        run_until_used(&backend, &ctrl);
+        assert_eq!(ctrl.response_type(0), VIRTIO_GPU_RESP_OK_NODATA);
+        assert!(!backend.fence_state.lock().is_empty());
+
+        // Fence state must not outlive the frontend it was recorded for.
+        let ctrl_queue = backend.stop_queue(0).unwrap();
+        assert!(backend.fence_state.lock().is_empty());
+
+        backend.start_queue(0, ctrl_queue, mem).unwrap();
+        ctrl.push_cmd(fenced_cmd(1), true);
+        run_until_used(&backend, &ctrl);
+        assert_eq!(ctrl.response_type(1), VIRTIO_GPU_RESP_OK_NODATA);
+        assert!(!backend.fence_state.lock().is_empty());
+
+        backend.reset();
+        assert!(backend.fence_state.lock().is_empty());
     }
 }

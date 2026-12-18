@@ -156,6 +156,16 @@ struct FenceStateSnapshot {
 }
 
 impl FenceState {
+    pub(crate) fn reset(&mut self) {
+        self.descs.clear();
+        self.completed_fences.clear();
+    }
+
+    #[cfg(all(test, any(target_os = "android", target_os = "linux")))]
+    pub(crate) fn is_empty(&self) -> bool {
+        self.descs.is_empty() && self.completed_fences.is_empty()
+    }
+
     fn snapshot(&self) -> FenceStateSnapshot {
         assert!(self.descs.is_empty(), "can't snapshot with pending fences");
         FenceStateSnapshot {
