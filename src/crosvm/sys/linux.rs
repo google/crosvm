@@ -1631,8 +1631,8 @@ fn punch_holes_in_guest_mem_layout_for_mappings(
         anyhow::ensure!(
             layout_set
                 .iter()
-                .any(|(addr, size, _)| *addr <= mapping.address
-                    && mapping.address + mapping.size <= *addr + *size),
+                .any(|(start, end, _)| *start <= mapping.address
+                    && mapping.address + mapping.size <= *end),
             "RAM file-backed-mapping must be a subset of a RAM region"
         );
     }
@@ -5675,6 +5675,21 @@ mod tests {
                         .file_backed(test_file_backed_mapping(0x2000, 0x2000)),
                 ),
             ],
+        );
+
+        // File mapping starting inside and extending partially past the end of a non-zero-based
+        // region.
+        assert_eq!(
+            punch_holes_in_guest_mem_layout_for_mappings(
+                vec![
+                    (GuestAddress(0), 0xD000_0000, Default::default()),
+                    (GuestAddress(0x1_0000_0000), 0x8_0000, Default::default()),
+                ],
+                &[test_file_backed_mapping(0x1_0008_0000 - 0x1000, 0x2000)]
+            )
+            .unwrap_err()
+            .to_string(),
+            "RAM file-backed-mapping must be a subset of a RAM region",
         );
     }
 
