@@ -565,6 +565,13 @@ impl DisplayEvent {
             .fetch_max(self.observed.load(Ordering::SeqCst), Ordering::SeqCst);
     }
 
+    /// Clears any pending display event (e.g. on device reset).
+    pub fn clear(&self) {
+        let generation = self.generation.load(Ordering::SeqCst);
+        self.observed.store(generation, Ordering::SeqCst);
+        self.acked.store(generation, Ordering::SeqCst);
+    }
+
     /// Restores the pending state from a snapshot, which only stores a `bool`.
     ///
     /// When `pending` is `true`, `observed` stays behind `generation`, so an `events_clear` in
@@ -576,9 +583,7 @@ impl DisplayEvent {
         if pending {
             self.signal();
         } else {
-            let generation = self.generation.load(Ordering::SeqCst);
-            self.observed.store(generation, Ordering::SeqCst);
-            self.acked.store(generation, Ordering::SeqCst);
+            self.clear();
         }
     }
 }
@@ -592,6 +597,7 @@ pub struct VirtioGpu {
     mapper: Arc<Mutex<Option<Box<dyn SharedMemoryMapper>>>>,
     rutabaga: Rutabaga,
     resources: Map<u32, VirtioGpuResource>,
+    context_ids: Set<u32>,
     external_blob: bool,
     fixed_blob_mapping: bool,
     udmabuf_driver: Option<UdmabufDriver>,
@@ -617,6 +623,8 @@ pub struct VirtioGpuSnapshot {
     cursor_scanout: VirtioGpuScanoutSnapshot,
     rutabaga: DirectorySnapshot,
     resources: Map<u32, VirtioGpuResourceSnapshot>,
+    #[serde(default)]
+    context_ids: Set<u32>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -702,6 +710,7 @@ impl VirtioGpu {
             mapper,
             rutabaga,
             resources: Default::default(),
+            context_ids: Default::default(),
             external_blob,
             fixed_blob_mapping,
             udmabuf_driver,
@@ -1145,7 +1154,12 @@ impl VirtioGpu {
         }
 
         if resource.rutabaga_external_mapping {
-            self.rutabaga.unmap(resource_id)?;
+            if let Err(e) = self.rutabaga.unmap(resource_id) {
+                error!(
+                    "failed to unmap resource {} from rutabaga: {:#}",
+                    resource_id, e
+                );
+            }
         }
 
         self.rutabaga.unref_resource(resource_id)?;
@@ -1395,12 +1409,14 @@ impl VirtioGpu {
     ) -> VirtioGpuResult {
         self.rutabaga
             .create_context(ctx_id, context_init, context_name)?;
+        self.context_ids.insert(ctx_id);
         Ok(OkNoData)
     }
 
     /// Destroys a rutabaga context.
     pub fn destroy_context(&mut self, ctx_id: u32) -> VirtioGpuResult {
         self.rutabaga.destroy_context(ctx_id)?;
+        self.context_ids.remove(&ctx_id);
         Ok(OkNoData)
     }
 
@@ -1597,6 +1613,45 @@ impl VirtioGpu {
         Ok(OkNoData)
     }
 
+    /// Resets guest-driven GPU state while preserving the host display connection and rutabaga
+    /// instance so the device can be re-activated after a guest reset (e.g. UEFI -> OS handoff).
+    pub fn reset(&mut self) {
+        self.cursor_scanout.release_surface(&self.display);
+        self.cursor_scanout = VirtioGpuScanout::new_cursor();
+
+        for (&scanout_id, scanout) in self.scanouts.iter_mut() {
+            scanout.release_surface(&self.display);
+            // Primary scanouts should always have display params.
+            let params = scanout.display_params.take().unwrap();
+            *scanout = VirtioGpuScanout::new_primary(scanout_id, params);
+        }
+
+        // Destroying tracked contexts frees IDs for reuse and clears queued per-context fences in
+        // virglrenderer via `vrend_free_fences_for_context()`. On gfxstream,
+        // `VirtioGpuFrontend::destroyContext()` erases from `mContexts` without purging pending
+        // entries for that `ctx_id` from `mVirtioGpuTimelines`, so a stale async per-context fence
+        // can still fire after reactivation if the next driver reuses the same `ctx_id` (requires
+        // a follow-up in gfxstream).
+        for ctx_id in std::mem::take(&mut self.context_ids) {
+            if let Err(e) = self.rutabaga.destroy_context(ctx_id) {
+                error!("failed to destroy context {} during reset: {}", ctx_id, e);
+            }
+        }
+
+        let resource_ids: Vec<u32> = self.resources.keys().copied().collect();
+        for resource_id in resource_ids {
+            if let Err(e) = self.unref_resource(resource_id) {
+                error!(
+                    "failed to unref resource {} during reset: {}",
+                    resource_id, e
+                );
+            }
+        }
+
+        self.scanouts_updated.clear();
+        self.deferred_snapshot_load = None;
+    }
+
     pub fn suspend(&self) -> anyhow::Result<()> {
         self.rutabaga
             .suspend()
@@ -1641,6 +1696,7 @@ impl VirtioGpu {
                 .iter()
                 .map(|(i, r)| (*i, r.snapshot()))
                 .collect(),
+            context_ids: self.context_ids.clone(),
         })
     }
 
@@ -1701,6 +1757,7 @@ impl VirtioGpu {
             self.rutabaga
                 .restore(snapshot_directory)
                 .context("failed to restore rutabaga")?;
+            self.context_ids = snapshot.context_ids;
 
             for (id, s) in snapshot.resources.into_iter() {
                 let backing_iovecs = s.backing_iovecs.clone();
@@ -1727,8 +1784,11 @@ mod tests {
     use cros_async::MemRegion;
     use rutabaga_gfx::RutabagaBuilder;
     use rutabaga_gfx::RutabagaComponentType;
+    use rutabaga_gfx::RutabagaError;
     use rutabaga_gfx::RutabagaFenceHandler;
     use rutabaga_gfx::RUTABAGA_CAPSET_CROSS_DOMAIN;
+    use rutabaga_gfx::RUTABAGA_PIPE_BIND_RENDER_TARGET;
+    use rutabaga_gfx::RUTABAGA_PIPE_TEXTURE_2D;
     use smallvec::smallvec;
 
     use super::*;
@@ -1736,6 +1796,7 @@ mod tests {
     use crate::virtio::gpu::protocol::virtio_gpu_resource_attach_backing;
     use crate::virtio::gpu::protocol::virtio_gpu_resource_create_blob;
     use crate::virtio::gpu::protocol::GpuCommand;
+    use crate::virtio::gpu::protocol::VIRTIO_GPU_FORMAT_B8G8R8A8_UNORM;
     use crate::virtio::gpu::FenceState;
     use crate::virtio::gpu::Frontend;
     use crate::virtio::gpu::VIRTIO_GPU_BLOB_FLAG_USE_SHAREABLE;
@@ -2470,5 +2531,159 @@ mod tests {
         gpu3.restore(snapshot2).unwrap();
         gpu3.resume(&mem).unwrap();
         assert_eq!(gpu3.resources[&resource_id].backing_iovecs, None);
+    }
+
+    #[test]
+    fn reset_clears_resources_scanouts_and_display_event() {
+        let mem = GuestMemory::new(&[(GuestAddress(0), 0x10000)]).unwrap();
+        let mut virtio_gpu = new_test_virtio_gpu_2d();
+
+        let res_2d = ResourceCreate3D {
+            target: RUTABAGA_PIPE_TEXTURE_2D,
+            format: 1,
+            bind: RUTABAGA_PIPE_BIND_RENDER_TARGET,
+            width: 640,
+            height: 480,
+            depth: 1,
+            array_size: 1,
+            last_level: 0,
+            nr_samples: 0,
+            flags: 0,
+        };
+        let cursor_2d = ResourceCreate3D {
+            width: 64,
+            height: 64,
+            ..res_2d
+        };
+        virtio_gpu.resource_create_3d(1, res_2d).unwrap();
+        virtio_gpu.resource_create_3d(2, cursor_2d).unwrap();
+        assert!(matches!(
+            virtio_gpu.resource_create_3d(1, res_2d),
+            Err(ErrRutabaga(RutabagaError::InvalidResourceId))
+        ));
+        virtio_gpu
+            .set_scanout(scanout_rect(640, 480), 0, 1, None)
+            .unwrap();
+        virtio_gpu.update_cursor(2, 0, 10, 20).unwrap();
+        assert!(virtio_gpu.scanouts[&0].surface_id.is_some());
+        assert_eq!(virtio_gpu.scanouts[&0].width, 640);
+        assert_eq!(virtio_gpu.scanouts[&0].height, 480);
+        assert!(virtio_gpu.cursor_scanout.surface_id.is_some());
+        assert_eq!(virtio_gpu.cursor_scanout.parent_scanout_id, Some(0));
+        virtio_gpu.scanouts_updated.signal();
+        let snapshot = virtio_gpu.snapshot().unwrap();
+        virtio_gpu.restore(snapshot).unwrap();
+        assert!(virtio_gpu.deferred_snapshot_load.is_some());
+
+        virtio_gpu.reset();
+
+        assert!(virtio_gpu.resources.is_empty());
+        assert!(virtio_gpu.scanouts[&0].surface_id.is_none());
+        assert!(virtio_gpu.scanouts[&0].resource_id.is_none());
+        assert_eq!(virtio_gpu.scanouts[&0].width, 800);
+        assert_eq!(virtio_gpu.scanouts[&0].height, 600);
+        assert!(virtio_gpu.cursor_scanout.surface_id.is_none());
+        assert!(virtio_gpu.cursor_scanout.parent_surface_id.is_none());
+        assert!(virtio_gpu.cursor_scanout.parent_scanout_id.is_none());
+        assert!(virtio_gpu.cursor_scanout.resource_id.is_none());
+        assert!(virtio_gpu.cursor_scanout.position.is_none());
+        assert!(!virtio_gpu.scanouts_updated.is_pending());
+        assert!(virtio_gpu.deferred_snapshot_load.is_none());
+        virtio_gpu.resume(&mem).unwrap();
+        assert!(virtio_gpu.resources.is_empty());
+
+        // Reusing resource ID 1 after reset must succeed (Linux DRM allocates starting from 1).
+        virtio_gpu.resource_create_3d(1, res_2d).unwrap();
+        virtio_gpu
+            .set_scanout(scanout_rect(800, 600), 0, 1, None)
+            .unwrap();
+    }
+
+    #[test]
+    fn reset_destroys_tracked_contexts_for_reuse() {
+        let mut virtio_gpu = new_test_virtio_gpu();
+
+        virtio_gpu
+            .create_context(1, RUTABAGA_CAPSET_CROSS_DOMAIN, Some("ctx1"))
+            .unwrap();
+        assert!(matches!(
+            virtio_gpu.create_context(1, RUTABAGA_CAPSET_CROSS_DOMAIN, Some("ctx1")),
+            Err(ErrRutabaga(RutabagaError::InvalidContextId))
+        ));
+        assert!(virtio_gpu.context_ids.contains(&1));
+
+        virtio_gpu.reset();
+        assert!(virtio_gpu.context_ids.is_empty());
+
+        // Reusing context ID 1 after reset must succeed (new driver allocates ctx IDs from 1).
+        virtio_gpu
+            .create_context(1, RUTABAGA_CAPSET_CROSS_DOMAIN, Some("ctx1_reused"))
+            .unwrap();
+        virtio_gpu.destroy_context(1).unwrap();
+        assert!(virtio_gpu.context_ids.is_empty());
+    }
+
+    #[test]
+    fn context_ids_survive_snapshot_restore_and_default_when_absent() {
+        let mem = GuestMemory::new(&[(GuestAddress(0), 0x10000)]).unwrap();
+        let mut gpu1 = new_test_virtio_gpu_2d();
+        // Seed `context_ids` directly because `Rutabaga2D` implements snapshot/restore without
+        // `create_context()`, while `CrossDomain` does not implement snapshot/restore.
+        gpu1.context_ids = Set::from([1, 3]);
+        let snapshot = gpu1.snapshot().unwrap();
+        let mut snapshot_json = serde_json::to_value(&snapshot).unwrap();
+
+        let roundtripped: VirtioGpuSnapshot =
+            serde_json::from_value(snapshot_json.clone()).unwrap();
+        let mut gpu2 = new_test_virtio_gpu_2d();
+        gpu2.restore(roundtripped).unwrap();
+        gpu2.resume(&mem).unwrap();
+        assert_eq!(gpu2.context_ids, Set::from([1, 3]));
+
+        // Older snapshots without `context_ids` must deserialize via `#[serde(default)]` and clear
+        // any prior tracked IDs on resume.
+        assert!(snapshot_json
+            .as_object_mut()
+            .unwrap()
+            .remove("context_ids")
+            .is_some());
+        let legacy_snapshot: VirtioGpuSnapshot = serde_json::from_value(snapshot_json).unwrap();
+        assert!(legacy_snapshot.context_ids.is_empty());
+        let mut gpu3 = new_test_virtio_gpu_2d();
+        gpu3.context_ids.insert(9);
+        gpu3.restore(legacy_snapshot).unwrap();
+        gpu3.resume(&mem).unwrap();
+        assert!(gpu3.context_ids.is_empty());
+    }
+
+    #[test]
+    fn unref_resource_still_unrefs_rutabaga_when_unmap_fails() {
+        let mut virtio_gpu = new_test_virtio_gpu_2d();
+        let info = ResourceCreate3D {
+            target: RUTABAGA_PIPE_TEXTURE_2D,
+            format: VIRTIO_GPU_FORMAT_B8G8R8A8_UNORM,
+            bind: RUTABAGA_PIPE_BIND_RENDER_TARGET,
+            width: 64,
+            height: 64,
+            depth: 1,
+            array_size: 1,
+            last_level: 0,
+            nr_samples: 0,
+            flags: 0,
+        };
+        virtio_gpu.resource_create_3d(1, info).unwrap();
+        // Force the external-mapping unmap path; Rutabaga2D::unmap returns Unsupported.
+        virtio_gpu
+            .resources
+            .get_mut(&1)
+            .unwrap()
+            .rutabaga_external_mapping = true;
+
+        virtio_gpu.reset();
+        assert!(virtio_gpu.resources.is_empty());
+
+        // If `rutabaga.unref_resource(1)` was skipped after `unmap` failed, recreating ID 1 would
+        // fail with `ErrRutabaga(InvalidResourceId)`.
+        virtio_gpu.resource_create_3d(1, info).unwrap();
     }
 }

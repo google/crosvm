@@ -5,4 +5,5 @@
 @include /usr/share/policy/crosvm/gpu_common.policy
 
 socket: arg0 == AF_UNIX && arg1 in SOCK_STREAM|SOCK_CLOEXEC|SOCK_NONBLOCK && arg2 == 0
+setsockopt: arg1 == SOL_SOCKET && arg2 == SO_SNDTIMEO || arg1 == SOL_SOCKET && arg2 == SO_SNDTIMEO_NEW || arg1 == SOL_SOCKET && arg2 == SO_SNDTIMEO_OLD
 clone: arg0 & CLONE_THREAD

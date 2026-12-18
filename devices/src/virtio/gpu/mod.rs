@@ -16,6 +16,7 @@ use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::mpsc;
 use std::sync::Arc;
+use std::time::Duration;
 
 use ::snapshot::AnySnapshot;
 use anyhow::anyhow;
@@ -39,6 +40,7 @@ use base::Result;
 use base::SafeDescriptor;
 use base::SendTube;
 use base::Tube;
+use base::TubeError;
 use base::VmEventType;
 use base::WaitContext;
 use base::WorkerThread;
@@ -82,6 +84,7 @@ use self::virtio_gpu::VirtioGpu;
 use self::virtio_gpu::VirtioGpuSnapshot;
 use super::copy_config;
 use super::resource_bridge::ResourceRequest;
+use super::resource_bridge::ResourceResponse;
 use super::DescriptorChain;
 use super::DeviceType;
 use super::Interrupt;
@@ -97,6 +100,9 @@ use crate::PciAddress;
 // First queue is for virtio gpu commands. Second queue is for cursor commands, which we expect
 // there to be fewer of.
 const QUEUE_SIZES: &[u16] = &[512, 16];
+// Bound per-bridge draining during guest reset so a busy or unresponsive peer cannot stall reset.
+const RESOURCE_BRIDGE_RESET_DRAIN_LIMIT: usize = 64;
+const RESOURCE_BRIDGE_RESET_SEND_TIMEOUT: Duration = Duration::from_millis(10);
 
 #[derive(Copy, Clone, Default, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum GpuMode {
@@ -142,6 +148,10 @@ struct FenceDescriptor {
 pub struct FenceState {
     descs: Vec<FenceDescriptor>,
     completed_fences: BTreeMap<VirtioGpuRing, u64>,
+    // Highest non-zero fence ID submitted per ring (cleared on reset, seeded from
+    // `completed_fences` on restore), used by the fence completion handler to drop stale async
+    // completions from before a reset.
+    max_fence_ids: BTreeMap<VirtioGpuRing, u64>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -159,11 +169,12 @@ impl FenceState {
     pub(crate) fn reset(&mut self) {
         self.descs.clear();
         self.completed_fences.clear();
+        self.max_fence_ids.clear();
     }
 
     #[cfg(all(test, any(target_os = "android", target_os = "linux")))]
     pub(crate) fn is_empty(&self) -> bool {
-        self.descs.is_empty() && self.completed_fences.is_empty()
+        self.descs.is_empty() && self.completed_fences.is_empty() && self.max_fence_ids.is_empty()
     }
 
     fn snapshot(&self) -> FenceStateSnapshot {
@@ -176,6 +187,12 @@ impl FenceState {
     fn restore(&mut self, snapshot: FenceStateSnapshot) {
         assert!(self.descs.is_empty(), "can't restore activated device");
         self.completed_fences = snapshot.completed_fences;
+        self.max_fence_ids = self
+            .completed_fences
+            .iter()
+            .filter(|(_, &id)| id > 0)
+            .map(|(ring, &id)| (ring.clone(), id))
+            .collect();
     }
 }
 
@@ -354,6 +371,11 @@ where
                 };
 
                 let mut fence_state = fence_state.lock();
+                if completed_fence.fence_id
+                    > fence_state.max_fence_ids.get(&ring).copied().unwrap_or(0)
+                {
+                    return;
+                }
                 // TODO(dverkamp): use `drain_filter()` when it is stabilized
                 let mut i = 0;
                 while i < fence_state.descs.len() {
@@ -370,10 +392,16 @@ where
                     }
                 }
 
-                // Update the last completed fence for this context
-                fence_state
-                    .completed_fences
-                    .insert(ring, completed_fence.fence_id);
+                // Update the last completed fence for this context without rolling back the
+                // high-water mark if an older completion arrives late. Missing entries default
+                // to 0, so zero fence IDs do not need to be stored.
+                if completed_fence.fence_id > 0 {
+                    fence_state
+                        .completed_fences
+                        .entry(ring)
+                        .and_modify(|id| *id = (*id).max(completed_fence.fence_id))
+                        .or_insert(completed_fence.fence_id);
+                }
             }
 
             if signal {
@@ -784,6 +812,22 @@ impl Frontend {
                     ctx_id = ctrl_hdr.ctx_id.to_native();
                     ring_idx = ctrl_hdr.ring_idx;
 
+                    // Record the fence ID before `create_fence()` because synchronous backends
+                    // invoke `fence_handler` inline during `create_fence()`. Missing entries
+                    // default to 0, so zero fence IDs do not need to be stored.
+                    if fence_id > 0 {
+                        let ring = match flags & VIRTIO_GPU_FLAG_INFO_RING_IDX {
+                            0 => VirtioGpuRing::Global,
+                            _ => VirtioGpuRing::ContextSpecific { ctx_id, ring_idx },
+                        };
+                        self.fence_state
+                            .lock()
+                            .max_fence_ids
+                            .entry(ring)
+                            .and_modify(|id| *id = (*id).max(fence_id))
+                            .or_insert(fence_id);
+                    }
+
                     let fence = RutabagaFence {
                         flags,
                         fence_id,
@@ -909,6 +953,7 @@ struct WorkerActivateRequest {
 enum WorkerRequest {
     Activate(WorkerActivateRequest),
     Suspend,
+    Reset,
     Snapshot,
     Restore(WorkerSnapshot),
 }
@@ -1094,17 +1139,20 @@ impl Worker {
 
             match request {
                 WorkerRequest::Activate(request) => {
-                    let response = self.on_activate(request).map(|_| WorkerResponse::Ok);
+                    let result = self.on_activate(request);
+                    let activated = result.is_ok();
                     self.response_sender
-                        .send(response)
+                        .send(result.map(|_| WorkerResponse::Ok))
                         .expect("failed to send gpu worker response for activate");
 
-                    let stop_reason = self
-                        .run_until_sleep_or_exit()
-                        .expect("failed to run gpu worker processing");
+                    if activated {
+                        let stop_reason = self
+                            .run_until_sleep_or_exit()
+                            .expect("failed to run gpu worker processing");
 
-                    if let WorkerStopReason::Kill = stop_reason {
-                        break;
+                        if let WorkerStopReason::Kill = stop_reason {
+                            break;
+                        }
                     }
                 }
                 WorkerRequest::Suspend => {
@@ -1112,6 +1160,12 @@ impl Worker {
                     self.response_sender
                         .send(response)
                         .expect("failed to send gpu worker response for suspend");
+                }
+                WorkerRequest::Reset => {
+                    self.on_reset();
+                    self.response_sender
+                        .send(Ok(WorkerResponse::Ok))
+                        .expect("failed to send gpu worker response for reset");
                 }
                 WorkerRequest::Snapshot => {
                     let response = self.on_snapshot().map(WorkerResponse::Snapshot);
@@ -1137,10 +1191,15 @@ impl Worker {
                 ctrl_queue: request.resources.ctrl_queue.clone(),
             });
 
-        self.state
+        if let Err(e) = self
+            .state
             .virtio_gpu
             .resume(&request.resources.mem)
-            .context("gpu worker failed to activate virtio frontend")?;
+            .context("gpu worker failed to activate virtio frontend")
+        {
+            self.fence_handler_resources.lock().take();
+            return Err(e);
+        }
 
         self.activation_resources = Some(request.resources);
 
@@ -1168,6 +1227,19 @@ impl Worker {
         };
 
         Ok(GpuDeactivationResources { queues })
+    }
+
+    fn on_reset(&mut self) {
+        // Flush virglrenderer's poll eventfd, check pending queries, and wake vrend-sync.
+        // Virglrenderer uses async fence callbacks (and other backends have a no-op
+        // `event_poll()`), so this does not synchronously drain all pending completions before
+        // `FenceState::reset()`. Late pre-reset completions above `max_fence_ids[ring]` are
+        // dropped in the fence handler for both global and context-specific rings, though aliasing
+        // within `1..=max_fence_ids[ring]` still requires ctx0/timeline reset in the renderer.
+        self.state.event_poll();
+        self.fence_state.lock().reset();
+        self.state.virtio_gpu.reset();
+        self.resource_bridges.reset();
     }
 
     fn on_snapshot(&mut self) -> anyhow::Result<WorkerSnapshot> {
@@ -1909,6 +1981,20 @@ impl VirtioDevice for Gpu {
         interrupt: Interrupt,
         mut queues: BTreeMap<usize, Queue>,
     ) -> anyhow::Result<()> {
+        match self.worker_state {
+            WorkerState::Error => {
+                return Err(anyhow!(
+                    "failed to activate virtio gpu worker which is in error state"
+                ));
+            }
+            WorkerState::Active => {
+                return Err(anyhow!(
+                    "failed to activate virtio gpu worker which is already active"
+                ));
+            }
+            WorkerState::Inactive => (),
+        }
+
         if queues.len() != QUEUE_SIZES.len() {
             return Err(anyhow!(
                 "expected {} queues, got {}",
@@ -1917,12 +2003,19 @@ impl VirtioDevice for Gpu {
             ));
         }
 
+        let (Some(worker_request_sender), Some(worker_response_receiver)) =
+            (&self.worker_request_sender, &self.worker_response_receiver)
+        else {
+            return Err(anyhow!("worker thread missing on activate?"));
+        };
+
         let ctrl_queue = SharedQueueReader::new(queues.remove(&0).unwrap());
         let cursor_queue = LocalQueueReader::new(queues.remove(&1).unwrap());
 
-        self.worker_request_sender
-            .as_ref()
-            .context("worker thread missing on activate?")?
+        // Assume Error until activation succeeds so any early `?` poisons worker_state.
+        self.worker_state = WorkerState::Error;
+
+        worker_request_sender
             .send(WorkerRequest::Activate(WorkerActivateRequest {
                 resources: GpuActivationResources {
                     mem,
@@ -1933,14 +2026,11 @@ impl VirtioDevice for Gpu {
             }))
             .map_err(|e| anyhow!("failed to send virtio gpu worker activate request: {:?}", e))?;
 
-        self.worker_response_receiver
-            .as_ref()
-            .context("worker thread missing on activate?")?
+        worker_response_receiver
             .recv()
-            .inspect(|_| self.worker_state = WorkerState::Active)
-            .inspect_err(|_| self.worker_state = WorkerState::Error)
             .context("failed to receive response for virtio gpu worker resume request")??;
 
+        self.worker_state = WorkerState::Active;
         Ok(())
     }
 
@@ -2003,6 +2093,9 @@ impl VirtioDevice for Gpu {
             &self.worker_response_receiver,
             &self.worker_suspend_evt,
         ) {
+            // Assume Error until every suspend step succeeds so any early `?` poisons worker_state.
+            self.worker_state = WorkerState::Error;
+
             worker_request_sender
                 .send(WorkerRequest::Suspend)
                 .map_err(|e| {
@@ -2018,13 +2111,13 @@ impl VirtioDevice for Gpu {
 
             let response = worker_response_receiver
                 .recv()
-                .inspect(|_| self.worker_state = WorkerState::Inactive)
-                .inspect_err(|_| self.worker_state = WorkerState::Error)
                 .context("failed to receive response for virtio gpu worker suspend request")??;
 
             worker_suspend_evt
                 .reset()
                 .context("failed to reset virtio gpu worker suspend event")?;
+
+            self.worker_state = WorkerState::Inactive;
 
             match response {
                 WorkerResponse::Suspend(deactivation_resources) => Ok(deactivation_resources
@@ -2155,14 +2248,41 @@ impl VirtioDevice for Gpu {
     }
 
     fn reset(&mut self) -> anyhow::Result<()> {
-        self.stop_worker_thread();
-        Ok(())
+        // Keep the one-shot worker thread alive across guest resets (e.g. UEFI -> OS handoff)
+        // because `start_worker_thread()` consumes single-owner tubes/devices in
+        // `on_device_sandboxed()` and OpenGL renderers remain bound to this thread.
+        let _ = self.virtio_sleep()?;
+
+        let (Some(worker_request_sender), Some(worker_response_receiver)) =
+            (&self.worker_request_sender, &self.worker_response_receiver)
+        else {
+            // Reset called before `on_device_sandboxed()` started the worker thread.
+            self.display_event.clear();
+            return Ok(());
+        };
+
+        self.worker_state = WorkerState::Error;
+
+        worker_request_sender
+            .send(WorkerRequest::Reset)
+            .map_err(|e| anyhow!("failed to send reset request to virtio gpu worker: {:?}", e))?;
+
+        let response = worker_response_receiver
+            .recv()
+            .context("failed to receive response for virtio gpu worker reset request")??;
+
+        self.worker_state = WorkerState::Inactive;
+
+        match response {
+            WorkerResponse::Ok => Ok(()),
+            _ => panic!("unexpected response from virtio gpu worker reset request"),
+        }
     }
 }
 
 impl Drop for Gpu {
     fn drop(&mut self) {
-        let _ = self.reset();
+        self.stop_worker_thread();
     }
 }
 
@@ -2231,6 +2351,69 @@ impl ResourceBridges {
         self.reset_should_process();
     }
 
+    /// Clears pending flags and non-blockingly drains queued requests with
+    /// `ResourceResponse::Invalid` so stale pre-reset requests are not served after reactivation.
+    /// Bridges that are hung up, fail during drain, or still have queued requests after
+    /// `RESOURCE_BRIDGE_RESET_DRAIN_LIMIT` replies are closed and removed so peers unblock cleanly
+    /// and stale pre-reset requests cannot cross reset.
+    pub fn reset(&mut self) {
+        self.resource_bridges.retain(|bridge| {
+            Self::reset_bridge(bridge).unwrap_or_else(|e| {
+                error!("closing resource bridge during reset: {:#}", e);
+                false
+            })
+        });
+        self.reset_should_process();
+    }
+
+    /// Drains queued requests from a single resource bridge during guest reset.
+    ///
+    /// Returns `Ok(true)` to keep the bridge, `Ok(false)` if the peer already disconnected, or
+    /// `Err` if draining failed or hit `RESOURCE_BRIDGE_RESET_DRAIN_LIMIT`.
+    fn reset_bridge(bridge: &Tube) -> anyhow::Result<bool> {
+        let wait_ctx =
+            WaitContext::build_with(&[(bridge, ())]).context("failed to register bridge")?;
+
+        bridge
+            .set_send_timeout(Some(RESOURCE_BRIDGE_RESET_SEND_TIMEOUT))
+            .context("failed to set send timeout")?;
+
+        for drained in 0.. {
+            let events = wait_ctx
+                .wait_timeout(Duration::ZERO)
+                .context("failed to poll bridge")?;
+            let Some(event) = events.iter().next() else {
+                break;
+            };
+            if event.is_hungup {
+                return Ok(false);
+            }
+            if !event.is_readable {
+                return Err(anyhow!("unexpected non-readable poll event"));
+            }
+            if drained >= RESOURCE_BRIDGE_RESET_DRAIN_LIMIT {
+                return Err(anyhow!(
+                    "bridge still has queued requests after reset drain limit ({})",
+                    RESOURCE_BRIDGE_RESET_DRAIN_LIMIT
+                ));
+            }
+
+            match bridge.recv::<ResourceRequest>() {
+                Ok(_) => {}
+                Err(TubeError::Disconnected) => return Ok(false),
+                Err(e) => return Err(e).context("failed to receive request"),
+            }
+            bridge
+                .send(&ResourceResponse::Invalid)
+                .context("failed to send invalid response")?;
+        }
+
+        bridge
+            .set_send_timeout(None)
+            .context("failed to restore send timeout")?;
+        Ok(true)
+    }
+
     fn reset_should_process(&mut self) {
         self.should_process.clear();
         self.should_process
@@ -2240,23 +2423,37 @@ impl ResourceBridges {
 
 #[cfg(all(test, unix))]
 mod tests {
+    use std::fs::File;
     use std::mem::offset_of;
+    use std::time::Instant;
 
+    use base::EventWaitResult;
+    use base::RecvTube;
     use hypervisor::MemCacheType;
 
     use super::*;
+    use crate::virtio::create_descriptor_chain;
+    use crate::virtio::descriptor_chain::VIRTQ_DESC_F_NEXT;
+    use crate::virtio::descriptor_chain::VIRTQ_DESC_F_WRITE;
+    use crate::virtio::Desc;
+    use crate::virtio::DescriptorType;
+    use crate::virtio::QueueConfig;
+    use crate::IrqEdgeEvent;
 
-    fn create_test_gpu(fixed_blob_mapping: bool) -> Gpu {
-        let (exit_evt_wrtube, _exit_evt_rdtube) = Tube::directional_pair().unwrap();
-        let (gpu_control_tube, _gpu_control_client) = Tube::pair().unwrap();
+    fn create_test_gpu_with_bridges(
+        fixed_blob_mapping: bool,
+        resource_bridges: Vec<Tube>,
+    ) -> (Gpu, RecvTube, Tube) {
+        let (exit_evt_wrtube, exit_evt_rdtube) = Tube::directional_pair().unwrap();
+        let (gpu_control_tube, gpu_control_client) = Tube::pair().unwrap();
         let gpu_params = GpuParameters {
             fixed_blob_mapping,
             ..Default::default()
         };
-        Gpu::new(
+        let gpu = Gpu::new(
             exit_evt_wrtube,
             gpu_control_tube,
-            Vec::new(),
+            resource_bridges,
             vec![DisplayBackend::Stub],
             &gpu_params,
             None,
@@ -2265,7 +2462,51 @@ mod tests {
             &BTreeMap::new(),
             #[cfg(any(target_os = "android", target_os = "linux"))]
             None,
-        )
+        );
+        (gpu, exit_evt_rdtube, gpu_control_client)
+    }
+
+    fn create_test_gpu(fixed_blob_mapping: bool) -> Gpu {
+        create_test_gpu_with_bridges(fixed_blob_mapping, Vec::new()).0
+    }
+
+    const CTRL_DESC_ADDR: u64 = 0x0000;
+    const CTRL_AVAIL_ADDR: u64 = 0x2000;
+    const CTRL_USED_ADDR: u64 = 0x3000;
+    const CTRL_CMD_ADDR: u64 = 0x4000;
+    const CTRL_RESP_ADDR: u64 = 0x4100;
+
+    fn activate_test_gpu(gpu: &mut Gpu) -> anyhow::Result<(GuestMemory, Event, Event)> {
+        let mem = GuestMemory::new(&[(GuestAddress(0), 0x10000)]).unwrap();
+        let irq_evt = IrqEdgeEvent::new().unwrap();
+        let irq_trigger = irq_evt.get_trigger().try_clone().unwrap();
+        let interrupt = Interrupt::new_mmio(irq_evt, false);
+        let ctrl_kick_evt = Event::new().unwrap();
+        let queues = QUEUE_SIZES
+            .iter()
+            .enumerate()
+            .map(|(idx, &size)| {
+                let mut queue_cfg = QueueConfig::new(size, 0);
+                let kick_evt = if idx == 0 {
+                    queue_cfg.set_desc_table(GuestAddress(CTRL_DESC_ADDR));
+                    queue_cfg.set_avail_ring(GuestAddress(CTRL_AVAIL_ADDR));
+                    queue_cfg.set_used_ring(GuestAddress(CTRL_USED_ADDR));
+                    ctrl_kick_evt.try_clone().unwrap()
+                } else {
+                    queue_cfg.set_desc_table(GuestAddress(0x6000));
+                    queue_cfg.set_avail_ring(GuestAddress(0x6100));
+                    queue_cfg.set_used_ring(GuestAddress(0x6200));
+                    Event::new().unwrap()
+                };
+                queue_cfg.set_ready(true);
+                let queue = queue_cfg
+                    .activate(&mem, kick_evt, interrupt.clone())
+                    .unwrap();
+                (idx, queue)
+            })
+            .collect();
+        gpu.activate(mem.clone(), interrupt, queues)?;
+        Ok((mem, ctrl_kick_evt, irq_trigger))
     }
 
     fn read_config_u32(gpu: &Gpu, offset: u64) -> u32 {
@@ -2343,5 +2584,660 @@ mod tests {
             );
         }
         assert!(drm_format_from_virtio_gpu_format(0).is_none());
+    }
+
+    #[test]
+    fn reset_keeps_worker_alive_for_reactivation() {
+        let (mut gpu, _exit_evt_rdtube, _gpu_control_client) =
+            create_test_gpu_with_bridges(false, Vec::new());
+
+        // Reset before `on_device_sandboxed()` must succeed and clear pending display events.
+        gpu.display_event.signal();
+        gpu.reset().unwrap();
+        assert!(!gpu.display_event.is_pending());
+
+        gpu.on_device_sandboxed();
+        // Reset while inactive before first activation must also succeed.
+        gpu.reset().unwrap();
+
+        activate_test_gpu(&mut gpu).unwrap();
+        // Reset while active must also clear pending display events via `WorkerRequest::Reset`.
+        gpu.display_event.signal();
+        gpu.reset().unwrap();
+        assert!(!gpu.display_event.is_pending());
+        // Repeated reset while inactive must remain idempotent.
+        gpu.reset().unwrap();
+        assert!(matches!(gpu.worker_state, WorkerState::Inactive));
+        assert!(gpu.worker_thread.is_some());
+
+        // Previously failed with "worker thread missing on activate?".
+        let (mem, ctrl_kick_evt, irq_trigger) = activate_test_gpu(&mut gpu).unwrap();
+        assert!(matches!(gpu.worker_state, WorkerState::Active));
+        // Double-activating an already-active worker must fail instead of deadlocking.
+        assert!(activate_test_gpu(&mut gpu).is_err());
+
+        // Prove the reactivated worker stays awake (e.g. `suspend_evt` was cleared) and handles a
+        // real ctrl-queue command.
+        let cmd = virtio_gpu_ctrl_hdr {
+            type_: Le32::from(VIRTIO_GPU_CMD_GET_DISPLAY_INFO),
+            ..Default::default()
+        };
+        mem.write_obj_at_addr(cmd, GuestAddress(CTRL_CMD_ADDR))
+            .unwrap();
+        mem.write_obj_at_addr(virtio_gpu_ctrl_hdr::default(), GuestAddress(CTRL_RESP_ADDR))
+            .unwrap();
+        let descs = [
+            Desc {
+                addr: Le64::from(CTRL_CMD_ADDR),
+                len: Le32::from(size_of::<virtio_gpu_ctrl_hdr>() as u32),
+                flags: Le16::from(VIRTQ_DESC_F_NEXT),
+                next: Le16::from(1),
+            },
+            Desc {
+                addr: Le64::from(CTRL_RESP_ADDR),
+                len: Le32::from(size_of::<virtio_gpu_resp_display_info>() as u32),
+                flags: Le16::from(VIRTQ_DESC_F_WRITE),
+                next: Le16::from(0),
+            },
+        ];
+        mem.write_obj_at_addr(descs, GuestAddress(CTRL_DESC_ADDR))
+            .unwrap();
+        mem.write_obj_at_addr(Le16::from(0), GuestAddress(CTRL_AVAIL_ADDR + 4))
+            .unwrap();
+        mem.write_obj_at_addr(Le16::from(1), GuestAddress(CTRL_AVAIL_ADDR + 2))
+            .unwrap();
+        ctrl_kick_evt.signal().unwrap();
+
+        assert_eq!(
+            irq_trigger.wait_timeout(Duration::from_secs(5)).unwrap(),
+            EventWaitResult::Signaled
+        );
+        let used_idx = mem
+            .read_obj_from_addr::<Le16>(GuestAddress(CTRL_USED_ADDR + 2))
+            .unwrap()
+            .to_native();
+        assert_eq!(used_idx, 1);
+        let resp = mem
+            .read_obj_from_addr::<virtio_gpu_ctrl_hdr>(GuestAddress(CTRL_RESP_ADDR))
+            .unwrap();
+        assert_eq!(resp.type_.to_native(), VIRTIO_GPU_RESP_OK_DISPLAY_INFO);
+
+        // Dropping `Gpu` must still stop and join the worker thread cleanly.
+        drop(gpu);
+    }
+
+    #[test]
+    fn reset_returns_error_when_worker_in_error_state() {
+        let mut gpu = create_test_gpu(false);
+        gpu.worker_state = WorkerState::Error;
+        assert!(gpu.reset().is_err());
+        assert!(activate_test_gpu(&mut gpu).is_err());
+    }
+
+    fn test_fence(ring: &VirtioGpuRing, fence_id: u64) -> RutabagaFence {
+        match *ring {
+            VirtioGpuRing::Global => RutabagaFence {
+                flags: VIRTIO_GPU_FLAG_FENCE,
+                fence_id,
+                ctx_id: 0,
+                ring_idx: 0,
+            },
+            VirtioGpuRing::ContextSpecific { ctx_id, ring_idx } => RutabagaFence {
+                flags: VIRTIO_GPU_FLAG_FENCE | VIRTIO_GPU_FLAG_INFO_RING_IDX,
+                fence_id,
+                ctx_id,
+                ring_idx,
+            },
+        }
+    }
+
+    fn setup_test_fence_handler() -> (GuestMemory, Arc<Mutex<FenceState>>, RutabagaFenceHandler) {
+        let mem = GuestMemory::new(&[(GuestAddress(0), 0x10000)]).unwrap();
+        let mut queue_cfg = QueueConfig::new(16, 0);
+        queue_cfg.set_desc_table(GuestAddress(0x0000));
+        queue_cfg.set_avail_ring(GuestAddress(0x0100));
+        queue_cfg.set_used_ring(GuestAddress(0x0200));
+        queue_cfg.set_ready(true);
+        let ctrl_queue = SharedQueueReader::new(
+            queue_cfg
+                .activate(&mem, Event::new().unwrap(), Interrupt::new_for_test())
+                .unwrap(),
+        );
+        let fence_state = Arc::new(Mutex::new(FenceState::default()));
+        let fence_handler_resources = Arc::new(Mutex::new(Some(FenceHandlerActivationResources {
+            mem: mem.clone(),
+            ctrl_queue,
+        })));
+        let fence_handler = create_fence_handler(fence_handler_resources, fence_state.clone());
+        (mem, fence_state, fence_handler)
+    }
+
+    fn new_gpu_with_channels(
+        worker_state: WorkerState,
+        suspend_evt: Event,
+    ) -> (
+        Gpu,
+        mpsc::Receiver<WorkerRequest>,
+        mpsc::Sender<anyhow::Result<WorkerResponse>>,
+    ) {
+        let mut gpu = create_test_gpu(false);
+        let (req_tx, req_rx) = mpsc::channel();
+        let (resp_tx, resp_rx) = mpsc::channel();
+        gpu.worker_request_sender = Some(req_tx);
+        gpu.worker_response_receiver = Some(resp_rx);
+        gpu.worker_suspend_evt = Some(suspend_evt);
+        gpu.worker_state = worker_state;
+        (gpu, req_rx, resp_tx)
+    }
+
+    fn drain_invalid_until_disconnected(client: &Tube) -> (usize, bool) {
+        let mut invalid_replies = 0usize;
+        let mut saw_reset = false;
+        loop {
+            match client.recv::<ResourceResponse>() {
+                Ok(ResourceResponse::Invalid) => invalid_replies += 1,
+                Err(TubeError::Recv(e)) if e.kind() == std::io::ErrorKind::ConnectionReset => {
+                    saw_reset = true;
+                }
+                Err(TubeError::Disconnected) => return (invalid_replies, saw_reset),
+                Ok(_) => panic!("unexpected non-Invalid response from closed bridge"),
+                Err(e) => panic!("unexpected error from closed bridge: {e:#}"),
+            }
+        }
+    }
+
+    #[test]
+    fn fence_state_reset_clears_completed_fences() {
+        let mem = GuestMemory::new(&[(GuestAddress(0), 0x1000)]).unwrap();
+        let desc_chain = create_descriptor_chain(
+            &mem,
+            GuestAddress(0),
+            GuestAddress(0x100),
+            vec![(DescriptorType::Writable, 16)],
+            0,
+        )
+        .unwrap();
+        let mut fence_state = FenceState::default();
+        fence_state
+            .completed_fences
+            .insert(VirtioGpuRing::Global, 5);
+        fence_state.max_fence_ids.insert(VirtioGpuRing::Global, 6);
+        fence_state.descs.push(FenceDescriptor {
+            ring: VirtioGpuRing::Global,
+            fence_id: 6,
+            desc_chain,
+            len: 16,
+        });
+        assert!(!fence_state.descs.is_empty());
+
+        fence_state.reset();
+        assert!(fence_state.completed_fences.is_empty());
+        assert!(fence_state.descs.is_empty());
+        assert!(fence_state.max_fence_ids.is_empty());
+    }
+
+    #[test]
+    fn fence_handler_ignores_stale_fences_after_reset() {
+        let (mem, fence_state, fence_handler) = setup_test_fence_handler();
+        let completed =
+            |ring: &VirtioGpuRing| fence_state.lock().completed_fences.get(ring).copied();
+
+        let rutabaga = RutabagaBuilder::new(0, fence_handler.clone())
+            .set_default_component(RutabagaComponentType::Rutabaga2D)
+            .build()
+            .unwrap();
+        let virtio_gpu = build(
+            &[DisplayBackend::Stub],
+            vec![GpuDisplayParameters::default_with_mode(
+                GpuDisplayMode::Windowed(800, 600),
+            )],
+            Arc::new(DisplayEvent::default()),
+            rutabaga,
+            Arc::new(Mutex::new(None)),
+            /* external_blob= */ false,
+            /* fixed_blob_mapping= */ false,
+            /* udmabuf= */ false,
+            /* snapshot_scratch_directory= */ None,
+        )
+        .unwrap();
+        let mut frontend = Frontend::new(virtio_gpu, fence_state.clone());
+
+        let submit_fenced_get_display_info =
+            |frontend: &mut Frontend, ring: &VirtioGpuRing, fence_id: u64| {
+                let f = test_fence(ring, fence_id);
+                let cmd = virtio_gpu_ctrl_hdr {
+                    type_: Le32::from(VIRTIO_GPU_CMD_GET_DISPLAY_INFO),
+                    flags: Le32::from(f.flags),
+                    fence_id: Le64::from(f.fence_id),
+                    ctx_id: Le32::from(f.ctx_id),
+                    ring_idx: f.ring_idx,
+                    ..Default::default()
+                };
+                mem.write_obj_at_addr(cmd, GuestAddress(0x1000)).unwrap();
+                let chain = create_descriptor_chain(
+                    &mem,
+                    GuestAddress(0x0800),
+                    GuestAddress(0x1000),
+                    vec![
+                        (
+                            DescriptorType::Readable,
+                            size_of::<virtio_gpu_ctrl_hdr>() as u32,
+                        ),
+                        (
+                            DescriptorType::Writable,
+                            size_of::<virtio_gpu_resp_display_info>() as u32,
+                        ),
+                    ],
+                    0,
+                )
+                .unwrap();
+                frontend.process_descriptor(&mem, chain)
+            };
+
+        let ctx_ring = VirtioGpuRing::ContextSpecific {
+            ctx_id: 1,
+            ring_idx: 0,
+        };
+        assert!(
+            submit_fenced_get_display_info(&mut frontend, &VirtioGpuRing::Global, 50).is_some()
+        );
+        // Rutabaga2D does not implement per-context `create_fence`, so submitting on `ctx_ring`
+        // records `max_fence_ids[ctx_ring] = 99` and queues a pending descriptor until the fence
+        // handler fires.
+        assert!(submit_fenced_get_display_info(&mut frontend, &ctx_ring, 99).is_none());
+        assert_eq!(fence_state.lock().descs.len(), 1);
+        fence_handler.call(test_fence(&ctx_ring, 99));
+        assert!(fence_state.lock().descs.is_empty());
+        assert_eq!(completed(&VirtioGpuRing::Global), Some(50));
+        assert_eq!(completed(&ctx_ring), Some(99));
+
+        let snap = fence_state.lock().snapshot();
+        fence_state.lock().reset();
+
+        // Stale pre-reset global and context-specific completions must be ignored instead of
+        // pinning `completed_fences`.
+        fence_handler.call(test_fence(&VirtioGpuRing::Global, 50));
+        fence_handler.call(test_fence(&ctx_ring, 99));
+        assert!(fence_state.lock().completed_fences.is_empty());
+
+        // Post-reset fences on both rings bump `max_fence_ids` before `create_fence()` and can
+        // complete normally.
+        assert!(submit_fenced_get_display_info(&mut frontend, &VirtioGpuRing::Global, 1).is_some());
+        assert!(submit_fenced_get_display_info(&mut frontend, &ctx_ring, 1).is_none());
+        fence_handler.call(test_fence(&ctx_ring, 1));
+        assert!(fence_state.lock().descs.is_empty());
+        assert_eq!(completed(&VirtioGpuRing::Global), Some(1));
+        assert_eq!(completed(&ctx_ring), Some(1));
+
+        // Stale completions above `max_fence_ids[ring]` must not complete newer pending
+        // descriptors on either global or reused context-specific rings.
+        let pending_global = create_descriptor_chain(
+            &mem,
+            GuestAddress(0x0900),
+            GuestAddress(0x2000),
+            vec![(DescriptorType::Writable, 16)],
+            0,
+        )
+        .unwrap();
+        let pending_ctx = create_descriptor_chain(
+            &mem,
+            GuestAddress(0x0a00),
+            GuestAddress(0x2100),
+            vec![(DescriptorType::Writable, 16)],
+            0,
+        )
+        .unwrap();
+        {
+            let mut state = fence_state.lock();
+            state.descs.push(FenceDescriptor {
+                ring: VirtioGpuRing::Global,
+                fence_id: 2,
+                desc_chain: pending_global,
+                len: 16,
+            });
+            state.descs.push(FenceDescriptor {
+                ring: ctx_ring.clone(),
+                fence_id: 2,
+                desc_chain: pending_ctx,
+                len: 16,
+            });
+        }
+        fence_handler.call(test_fence(&VirtioGpuRing::Global, 50));
+        fence_handler.call(test_fence(&ctx_ring, 99));
+        assert_eq!(fence_state.lock().descs.len(), 2);
+        assert_eq!(completed(&VirtioGpuRing::Global), Some(1));
+        assert_eq!(completed(&ctx_ring), Some(1));
+
+        // Restoring a snapshot seeds per-ring high-water marks from the restored completed fences.
+        fence_state.lock().reset();
+        fence_state.lock().restore(snap);
+        fence_handler.call(test_fence(&VirtioGpuRing::Global, 51));
+        fence_handler.call(test_fence(&ctx_ring, 100));
+        assert_eq!(completed(&VirtioGpuRing::Global), Some(50));
+        assert_eq!(completed(&ctx_ring), Some(99));
+
+        // Zero fence IDs are equivalent to absent entries (default 0) and should not be stored
+        // in `max_fence_ids` or `completed_fences`.
+        fence_state.lock().reset();
+        let zero_ctx_ring = VirtioGpuRing::ContextSpecific {
+            ctx_id: 7,
+            ring_idx: 2,
+        };
+        assert!(submit_fenced_get_display_info(&mut frontend, &VirtioGpuRing::Global, 0).is_some());
+        assert!(submit_fenced_get_display_info(&mut frontend, &zero_ctx_ring, 0).is_some());
+        fence_handler.call(test_fence(&zero_ctx_ring, 0));
+        assert!(fence_state.lock().max_fence_ids.is_empty());
+        assert!(fence_state.lock().completed_fences.is_empty());
+
+        let mut zero_snap_map = BTreeMap::new();
+        zero_snap_map.insert(zero_ctx_ring.clone(), 0);
+        zero_snap_map.insert(VirtioGpuRing::Global, 5);
+        fence_state.lock().restore(FenceStateSnapshot {
+            completed_fences: zero_snap_map,
+        });
+        assert!(!fence_state
+            .lock()
+            .max_fence_ids
+            .contains_key(&zero_ctx_ring));
+        assert_eq!(
+            fence_state.lock().max_fence_ids.get(&VirtioGpuRing::Global),
+            Some(&5)
+        );
+
+        assert!(submit_fenced_get_display_info(&mut frontend, &VirtioGpuRing::Global, 6).is_some());
+        assert_eq!(
+            fence_state.lock().max_fence_ids.get(&VirtioGpuRing::Global),
+            Some(&6)
+        );
+        assert_eq!(completed(&VirtioGpuRing::Global), Some(6));
+    }
+
+    #[test]
+    fn reset_drains_queued_resource_bridge_requests_with_invalid() {
+        let (gpu_bridge, client_bridge) = Tube::pair().unwrap();
+        let (closed_gpu_bridge, closed_client_bridge) = Tube::pair().unwrap();
+        let (sent_closed_gpu_bridge, sent_closed_client_bridge) = Tube::pair().unwrap();
+        drop(closed_client_bridge);
+        sent_closed_client_bridge
+            .send(&ResourceRequest::GetBuffer { id: 9 })
+            .unwrap();
+        drop(sent_closed_client_bridge);
+
+        let (mut gpu, _exit_evt_rdtube, _gpu_control_client) = create_test_gpu_with_bridges(
+            false,
+            vec![gpu_bridge, closed_gpu_bridge, sent_closed_gpu_bridge],
+        );
+        gpu.on_device_sandboxed();
+
+        client_bridge
+            .send(&ResourceRequest::GetBuffer { id: 1 })
+            .unwrap();
+        client_bridge
+            .send(&ResourceRequest::GetFence { seqno: 7 })
+            .unwrap();
+
+        gpu.reset().unwrap();
+
+        let wait_ctx = WaitContext::build_with(&[(&client_bridge, ())]).unwrap();
+        for _ in 0..2 {
+            let events = wait_ctx.wait_timeout(Duration::from_secs(1)).unwrap();
+            assert_eq!(events.len(), 1);
+            assert!(matches!(
+                client_bridge.recv::<ResourceResponse>().unwrap(),
+                ResourceResponse::Invalid
+            ));
+        }
+
+        // Draining empty and already-hung-up bridges on a subsequent reset must not block.
+        gpu.reset().unwrap();
+
+        // Direct check that `should_process` is also cleared when resetting a marked bridge.
+        let (marked_bridge, marked_client) = Tube::pair().unwrap();
+        let mut bridges = ResourceBridges::new(vec![marked_bridge]);
+        bridges.set_should_process(0);
+        marked_client
+            .send(&ResourceRequest::GetBuffer { id: 3 })
+            .unwrap();
+        bridges.reset();
+        assert!(!bridges.should_process[0]);
+        assert!(matches!(
+            marked_client.recv::<ResourceResponse>().unwrap(),
+            ResourceResponse::Invalid
+        ));
+    }
+
+    #[test]
+    fn reset_marks_worker_error_and_fails_retry_when_suspend_fails() {
+        let (mut gpu, req_rx, resp_tx) =
+            new_gpu_with_channels(WorkerState::Active, Event::new().unwrap());
+
+        resp_tx
+            .send(Err(anyhow!("simulated suspend failure")))
+            .unwrap();
+        assert!(gpu.reset().is_err());
+        assert!(matches!(req_rx.try_recv(), Ok(WorkerRequest::Suspend)));
+        assert!(matches!(gpu.worker_state, WorkerState::Error));
+
+        // Retrying reset or re-activating must fail immediately instead of issuing Reset/Activate.
+        assert!(gpu.reset().is_err());
+        assert!(activate_test_gpu(&mut gpu).is_err());
+        assert!(matches!(req_rx.try_recv(), Err(mpsc::TryRecvError::Empty)));
+    }
+
+    #[test]
+    fn reset_marks_worker_error_when_suspend_send_or_signal_fails() {
+        // Case 1: send(WorkerRequest::Suspend) fails after the worker channel closed.
+        let (mut gpu, req_rx, _resp_tx) =
+            new_gpu_with_channels(WorkerState::Active, Event::new().unwrap());
+        drop(req_rx);
+
+        assert!(gpu.reset().is_err());
+        assert!(matches!(gpu.worker_state, WorkerState::Error));
+        assert!(gpu.virtio_wake(None).is_err());
+        assert!(gpu.reset().is_err());
+
+        // Case 2: worker_suspend_evt.signal() fails after Suspend was queued.
+        // A read-only fd fails `write()` in `Event::signal()` with EBADF.
+        let unwritable_evt = Event::from(SafeDescriptor::from(File::open("/dev/null").unwrap()));
+        let (mut gpu, req_rx, _resp_tx) =
+            new_gpu_with_channels(WorkerState::Active, unwritable_evt);
+
+        assert!(gpu.reset().is_err());
+        assert!(matches!(req_rx.try_recv(), Ok(WorkerRequest::Suspend)));
+        assert!(matches!(gpu.worker_state, WorkerState::Error));
+
+        // Retry must fail immediately rather than queuing a second Suspend ahead of Reset.
+        assert!(gpu.reset().is_err());
+        assert!(matches!(req_rx.try_recv(), Err(mpsc::TryRecvError::Empty)));
+    }
+
+    #[test]
+    fn activate_marks_worker_error_when_worker_fails() {
+        // Case 1: the worker reports that activation failed.
+        let (mut gpu, req_rx, resp_tx) =
+            new_gpu_with_channels(WorkerState::Inactive, Event::new().unwrap());
+        resp_tx
+            .send(Err(anyhow!("simulated activate failure")))
+            .unwrap();
+        assert!(activate_test_gpu(&mut gpu).is_err());
+        assert!(matches!(req_rx.try_recv(), Ok(WorkerRequest::Activate(_))));
+        assert!(matches!(gpu.worker_state, WorkerState::Error));
+
+        // Case 2: send(WorkerRequest::Activate) fails after the worker channel closed.
+        let (mut gpu, req_rx, _resp_tx) =
+            new_gpu_with_channels(WorkerState::Inactive, Event::new().unwrap());
+        drop(req_rx);
+        assert!(activate_test_gpu(&mut gpu).is_err());
+        assert!(matches!(gpu.worker_state, WorkerState::Error));
+    }
+
+    #[test]
+    fn fence_handler_keeps_completed_fences_monotonic() {
+        let (_mem, fence_state, fence_handler) = setup_test_fence_handler();
+        let completed =
+            |ring: &VirtioGpuRing| fence_state.lock().completed_fences.get(ring).copied();
+        let ctx_ring = VirtioGpuRing::ContextSpecific {
+            ctx_id: 1,
+            ring_idx: 0,
+        };
+        {
+            let mut state = fence_state.lock();
+            state.max_fence_ids.insert(VirtioGpuRing::Global, 5);
+            state.max_fence_ids.insert(ctx_ring.clone(), 99);
+        }
+
+        // Complete post-reset global fence 5, then deliver a stale pre-reset global fence 2
+        // (<= max_fence_ids[Global]); high-water mark must stay at 5.
+        fence_handler.call(test_fence(&VirtioGpuRing::Global, 5));
+        fence_handler.call(test_fence(&VirtioGpuRing::Global, 2));
+        assert_eq!(completed(&VirtioGpuRing::Global), Some(5));
+
+        // Same monotonicity guarantee for context-specific rings (e.g. reused gfxstream ctx_id).
+        fence_handler.call(test_fence(&ctx_ring, 99));
+        fence_handler.call(test_fence(&ctx_ring, 12));
+        assert_eq!(completed(&ctx_ring), Some(99));
+    }
+
+    fn try_get_send_timeout(tube: &Tube) -> Option<(libc::time_t, libc::suseconds_t)> {
+        // Initialize with non-zero sentinels so a no-op getsockopt() cannot falsely pass.
+        let mut tv = libc::timeval {
+            tv_sec: -1,
+            tv_usec: -1,
+        };
+        let mut len = size_of::<libc::timeval>() as libc::socklen_t;
+        // SAFETY: `tube` owns a valid Unix socket descriptor and `tv`/`len` point to properly
+        // aligned writable storage of size `size_of::<libc::timeval>()`.
+        let ret = unsafe {
+            libc::getsockopt(
+                tube.as_raw_descriptor(),
+                libc::SOL_SOCKET,
+                libc::SO_SNDTIMEO,
+                (&mut tv as *mut libc::timeval).cast(),
+                &mut len,
+            )
+        };
+        if ret == 0 && len as usize == size_of::<libc::timeval>() {
+            Some((tv.tv_sec, tv.tv_usec))
+        } else {
+            None
+        }
+    }
+
+    #[test]
+    fn reset_caps_resource_bridge_drain_and_restores_send_timeout() {
+        // Case 1: a live bridge that still has queued requests after the drain limit is closed so
+        // stale pre-reset requests cannot cross reset, while healthy sibling bridges are drained,
+        // kept, and have `SO_SNDTIMEO` restored to `None`.
+        let (capped_gpu, capped_client) = Tube::pair().unwrap();
+        let (other_gpu, other_client) = Tube::pair().unwrap();
+        for id in 0..=RESOURCE_BRIDGE_RESET_DRAIN_LIMIT {
+            capped_client
+                .send(&ResourceRequest::GetBuffer { id: id as u32 })
+                .unwrap();
+        }
+        other_client
+            .send(&ResourceRequest::GetBuffer { id: 42 })
+            .unwrap();
+
+        let mut bridges = ResourceBridges::new(vec![capped_gpu, other_gpu]);
+        bridges.reset();
+
+        assert_eq!(bridges.resource_bridges.len(), 1);
+        assert_eq!(bridges.should_process.len(), 1);
+        // Closing `capped_gpu` while request #65 is still unread triggers `ECONNRESET` on Linux
+        // Unix seqpacket sockets (clearing `sk_err` on first recv, after which the 64 buffered
+        // `Invalid` replies and EOF/`Disconnected` follow). Drain until `Disconnected` and verify
+        // all 64 `Invalid` replies were sent and the peer observes the close.
+        let (capped_invalid_replies, capped_saw_reset) =
+            drain_invalid_until_disconnected(&capped_client);
+        assert_eq!(capped_invalid_replies, RESOURCE_BRIDGE_RESET_DRAIN_LIMIT);
+        assert!(capped_saw_reset);
+        assert!(matches!(
+            other_client.recv::<ResourceResponse>().unwrap(),
+            ResourceResponse::Invalid
+        ));
+
+        // Deterministically verify `SO_SNDTIMEO` was restored to `None` (0) on the kept bridge.
+        // Cross-arch unit tests under qemu-user (`qemu-aarch64` / `qemu-riscv64`) have broken
+        // `getsockopt(SO_SNDTIMEO)` emulation (returning `len == 0` or leaving `timeval`
+        // untouched), so probe round-trip support on a scratch tube first.
+        let (probe_tube, _probe_peer) = Tube::pair().unwrap();
+        probe_tube
+            .set_send_timeout(Some(Duration::from_millis(25)))
+            .unwrap();
+        let getsockopt_works = matches!(
+            try_get_send_timeout(&probe_tube),
+            Some((sec, usec)) if (sec == 0 && usec > 0) || sec > 0
+        );
+        #[cfg(target_arch = "x86_64")]
+        assert!(
+            getsockopt_works,
+            "expected getsockopt(SO_SNDTIMEO) to work on native x86_64"
+        );
+        if getsockopt_works {
+            assert_eq!(
+                try_get_send_timeout(&bridges.resource_bridges[0]),
+                Some((0, 0))
+            );
+        }
+
+        // A subsequent reset on the now-idle bridge must keep it and leave `SO_SNDTIMEO` cleared.
+        bridges.reset();
+        assert_eq!(bridges.resource_bridges.len(), 1);
+        if getsockopt_works {
+            assert_eq!(
+                try_get_send_timeout(&bridges.resource_bridges[0]),
+                Some((0, 0))
+            );
+        }
+
+        // Case 2: an unresponsive peer whose receive buffer is full must not hang `reset()`; the
+        // stalled bridge is closed/removed so the peer unblocks with `Disconnected` instead of
+        // hanging or desyncing.
+        let (stalled_gpu, stalled_client) = Tube::pair().unwrap();
+        stalled_gpu
+            .set_send_timeout(Some(Duration::from_millis(1)))
+            .unwrap();
+        let mut filled = false;
+        for _ in 0..4096 {
+            if stalled_gpu.send(&ResourceResponse::Invalid).is_err() {
+                filled = true;
+                break;
+            }
+        }
+        assert!(filled, "expected response buffer to fill");
+        stalled_gpu.set_send_timeout(None).unwrap();
+
+        for id in 1..=3 {
+            stalled_client
+                .send(&ResourceRequest::GetBuffer { id })
+                .unwrap();
+        }
+
+        let mut stalled_bridges = ResourceBridges::new(vec![stalled_gpu]);
+        let start = Instant::now();
+        stalled_bridges.reset();
+        assert!(start.elapsed() < Duration::from_secs(2));
+        assert!(stalled_bridges.resource_bridges.is_empty());
+        assert!(stalled_bridges.should_process.is_empty());
+
+        drain_invalid_until_disconnected(&stalled_client);
+    }
+
+    #[test]
+    fn reset_closes_hungup_resource_bridge_with_queued_requests() {
+        let (hungup_gpu, hungup_client) = Tube::pair().unwrap();
+        for id in 0..(RESOURCE_BRIDGE_RESET_DRAIN_LIMIT + 5) {
+            hungup_client
+                .send(&ResourceRequest::GetBuffer { id: id as u32 })
+                .unwrap();
+        }
+        drop(hungup_client);
+
+        let mut bridges = ResourceBridges::new(vec![hungup_gpu]);
+        bridges.reset();
+
+        assert!(bridges.resource_bridges.is_empty());
+        assert!(bridges.should_process.is_empty());
     }
 }
